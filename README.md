@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection and endpointing are done. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing and telephony audio conversion are done. The rest is on the roadmap below.
 
 ## What works today
 
@@ -33,16 +33,33 @@ $ python -m voice_agent_lab.vad call.wav --min-silence-ms 400
 1 segment(s) in 1.60s of audio
 ```
 
+`voice_agent_lab.telephony` converts between phone-network audio and what speech models expect.
+
+- G.711 μ-law encoder and decoder (8-bit companded ↔ 16-bit PCM), checked against reference byte values and a round-trip error bound.
+- `resample` converts between sample rates. Downsampling applies a windowed-sinc low-pass filter first, so content above the new Nyquist frequency is removed instead of aliasing into the speech band; upsampling interpolates linearly.
+- `FrameChunker` re-slices packets of arbitrary size into fixed frames (for example 160 bytes = 20 ms of 8 kHz μ-law), keeping the remainder between pushes.
+- `phone_to_pcm16k` / `pcm16k_to_phone` compose these for the two directions of a call.
+
+```python
+from voice_agent_lab import FrameChunker, StreamingVAD, phone_to_pcm16k
+
+chunker, vad = FrameChunker(160), StreamingVAD()
+for packet in packets_from_the_network():      # any size
+    for frame in chunker.push(packet):         # 20 ms of 8 kHz mu-law
+        event = vad.process(phone_to_pcm16k(frame))
+```
+
 ## Design notes
 
 - **Streaming state machine, not a batch function.** Real calls never hand you the whole recording. `detect_segments` is a thin wrapper over the streaming class, so both paths share one implementation and one set of tests.
 - **Boundaries are back-dated, detection is not.** A `speech_start` is only confirmed after `min_speech_ms`, but its `time_ms` points at where the speech actually began. `detected_at_ms` records when the detector knew.
+- **Pure standard library.** The codec and resampler favour clarity over speed (plain Python loops). They are fast enough for one call's real-time audio and are meant to be swapped for NumPy or a C resampler where throughput matters.
 - **Known limit:** an energy threshold cannot tell speech from loud noise, music or breathing. It is the right baseline to measure against. A model-based detector is a planned drop-in behind the same event interface.
 
 ## Roadmap
 
 - [x] Streaming VAD with endpointing
-- [ ] Telephony audio: μ-law codec and 8 kHz ↔ 16 kHz resampling
+- [x] Telephony audio: μ-law codec and 8 kHz ↔ 16 kHz resampling
 - [ ] Turn manager: listening / thinking / speaking states with barge-in
 - [ ] Provider-agnostic STT, LLM and TTS interfaces with fakes for testing
 - [ ] Sentence chunker so speech starts before the LLM finishes
