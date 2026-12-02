@@ -93,10 +93,24 @@ class StreamingVAD:
         self._speaking = False
         self._voiced_run = 0
         self._silent_run = 0
+        self._start_frame = 0
 
     @property
     def speaking(self) -> bool:
         return self._speaking
+
+    @property
+    def speech_ms(self) -> int:
+        """Length of the open speech segment, up to the last voiced frame.
+
+        Silence that has not yet ended the segment is excluded, so the value
+        does not keep growing during the endpointing wait. Zero when no speech
+        is open.
+        """
+        if not self._speaking:
+            return 0
+        frames = self._frame_index - self._silent_run - self._start_frame
+        return frames * self.config.frame_ms
 
     def process(self, frame: Sequence[int]) -> VADEvent | None:
         cfg = self.config
@@ -113,8 +127,8 @@ class StreamingVAD:
             if self._voiced_run >= cfg.min_speech_frames:
                 self._speaking = True
                 self._silent_run = 0
-                start_frame = index - self._voiced_run + 1
-                return VADEvent("speech_start", start_frame * cfg.frame_ms, detected_at)
+                self._start_frame = index - self._voiced_run + 1
+                return VADEvent("speech_start", self._start_frame * cfg.frame_ms, detected_at)
             return None
 
         if voiced:

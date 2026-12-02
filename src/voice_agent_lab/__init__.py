@@ -8,11 +8,16 @@ from .telephony import (
     phone_to_pcm16k,
     resample,
 )
+from .turn import TurnAction, TurnConfig, TurnManager, TurnState
 from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
 
 __all__ = [
     "FrameChunker",
     "StreamingVAD",
+    "TurnAction",
+    "TurnConfig",
+    "TurnManager",
+    "TurnState",
     "VADConfig",
     "VADEvent",
     "detect_segments",

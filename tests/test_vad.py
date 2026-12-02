@@ -136,3 +136,24 @@ def test_stereo_wav_is_rejected(tmp_path):
         wav.writeframes(b"\x00\x00" * 200)
     with pytest.raises(ValueError):
         read_wav(str(path))
+
+
+def test_speech_ms_grows_while_voiced_and_ignores_trailing_silence():
+    vad = StreamingVAD()
+    seen = []
+    for f in frames(tone(300) + silence(400)):
+        vad.process(f)
+        seen.append(vad.speech_ms)
+    assert seen[3] == 0  # 80 ms of tone: not yet confirmed as speech
+    assert seen[4] == 100  # confirmed, and measured from the real onset
+    assert seen[14] == 300
+    assert seen[20] == 300  # unconfirmed silence does not count as speech
+    assert seen[-1] == 0  # speech_end has fired
+
+
+def test_speech_ms_is_zero_after_flush():
+    vad = StreamingVAD()
+    for f in frames(tone(200)):
+        vad.process(f)
+    vad.flush()
+    assert vad.speech_ms == 0
