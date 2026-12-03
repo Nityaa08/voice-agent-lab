@@ -70,8 +70,8 @@ def test_short_speech_over_the_agent_is_ignored():
     turns = speaking()
     actions = turns.on_frame(START, speech_ms=100)
     actions += turns.on_frame(None, speech_ms=480)
-    actions += turns.on_frame(END, speech_ms=0)
     assert actions == []
+    assert turns.on_frame(END, speech_ms=0) == [TurnAction("discard_speech", 1)]
     assert turns.state is TurnState.SPEAKING
 
 
@@ -134,7 +134,7 @@ def run_over_agent_speech(audio: list[int], barge_in_ms: int = 500):
 def test_backchannel_audio_does_not_interrupt_despite_the_endpointing_wait():
     # 300 ms of sound: the VAD only confirms it ended at 600 ms, past barge_in_ms.
     log, turns = run_over_agent_speech(tone(300) + [0] * 16 * 700)
-    assert log == []
+    assert log == [(600, "discard_speech")]
     assert turns.state is TurnState.SPEAKING
 
 
@@ -142,3 +142,10 @@ def test_interrupting_audio_stops_playback_after_barge_in_ms():
     log, turns = run_over_agent_speech(tone(1000) + [0] * 16 * 700)
     assert log == [(500, "stop_playback"), (1300, "start_response")]
     assert turns.state is TurnState.THINKING
+
+
+def test_a_short_sound_during_playback_is_discarded_when_it_ends():
+    turns = speaking()
+    assert turns.on_frame(START, speech_ms=100) == []
+    assert turns.on_frame(END, speech_ms=0) == [TurnAction("discard_speech", 1)]
+    assert turns.state is TurnState.SPEAKING

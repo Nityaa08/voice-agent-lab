@@ -56,7 +56,7 @@ for packet in packets_from_the_network():      # 8 kHz mu-law, any size
 `voice_agent_lab.turn` decides who has the floor: `LISTENING`, `THINKING` or `SPEAKING`.
 
 - A finished caller utterance yields `start_response`. If the caller starts talking again before any reply has played, it yields `cancel_response`.
-- While the agent is speaking, `stop_playback` is issued only once the caller has been talking for `barge_in_ms` (default 500), so an "mm-hm" or a cough does not cut the agent off.
+- While the agent is speaking, `stop_playback` is issued only once the caller has been talking for `barge_in_ms` (default 500), so an "mm-hm" or a cough does not cut the agent off. When such a short sound ends, `discard_speech` tells the pipeline to drop any words transcribed from it.
 - Each response has a `turn_id`. Replies and playback notices that arrive for an older turn are rejected.
 - No I/O or timers: it takes VAD output and returns actions, so every rule is testable with plain values.
 
@@ -67,7 +67,7 @@ vad, turns = StreamingVAD(), TurnManager()
 for frame in frames_from_audio_source():
     event = vad.process(frame)
     for action in turns.on_frame(event, vad.speech_ms):
-        pipeline.handle(action)      # start_response / cancel_response / stop_playback
+        pipeline.handle(action)      # start / cancel response, stop playback, discard speech
 
 # from the speaking side:
 if turns.agent_started_speaking(turn_id):    # False: stale reply, discard it
@@ -95,7 +95,10 @@ for frame in frames_from_audio_source():
         for result in stt.finalize():       # flush the last words
             words.add(result)
     for action in turns.on_frame(event, vad.speech_ms):
-        pipeline.handle(action, words.text)
+        if action.kind == "discard_speech":  # "mm-hm" over the agent: drop its words
+            words.clear()
+        else:
+            pipeline.handle(action, words.text)
 
 # later, from the speaking side:
 if turns.agent_started_speaking(turn_id):
@@ -128,7 +131,7 @@ result.deletions, result.insertions, result.rate    # (1, 1, 0.333...)
 
 - **Push audio, poll results.** `send_audio` never waits for the network; only `finalize` and `close` block, each with a time limit. This keeps the interface synchronous and easy to test. It may change when the async pipeline lands.
 - **Words outlive a cancelled response.** The buffer is cleared when a reply starts playing, not when it is requested, so a caller who pauses mid-sentence is answered once, for the whole sentence.
-- **Known limit:** words spoken while the agent is talking (an ignored "mm-hm") are also transcribed. The pipeline must drop them or they will prefix the next utterance; that is not handled yet.
+- **Short sounds are dropped by action, not by word list.** `discard_speech` works in any language and needs no transcript. A short "stop" is dropped along with "mm-hm", and a result that arrives after `finalize` has timed out can still slip into the next utterance.
 - **Known limit:** `finalize` stops waiting on Deepgram's `from_finalize` marker, which is not guaranteed. Without it the call takes the full `finalize_timeout_s` (1 s).
 - **Known limit:** word error rate treats "four" and "4" as different words and weighs every word equally.
 

@@ -21,7 +21,9 @@ Interruption rules:
   is cancelled at once. The caller was probably not finished, so the pipeline
   should keep that turn's audio and treat the new speech as its continuation.
 * Caller speaks while ``SPEAKING``: playback stops only once the speech reaches
-  ``barge_in_ms``. Shorter sounds ("mm-hm", a cough) are ignored.
+  ``barge_in_ms``. Shorter sounds ("mm-hm", a cough) are ignored, and when one
+  ends ``discard_speech`` tells the pipeline to drop any words transcribed from
+  it, so they do not prefix the caller's next turn.
 
 Known limits:
 
@@ -62,7 +64,7 @@ class TurnConfig:
 
 @dataclass(frozen=True)
 class TurnAction:
-    kind: Literal["start_response", "cancel_response", "stop_playback"]
+    kind: Literal["start_response", "cancel_response", "stop_playback", "discard_speech"]
     turn_id: int
 
 
@@ -93,8 +95,10 @@ class TurnManager:
         kind = event.kind if event else None
 
         if self._state is TurnState.SPEAKING:
+            if kind == "speech_end":  # a short sound is over: keep talking
+                return [TurnAction("discard_speech", self._turn_id)]
             if speech_ms < self.config.barge_in_ms:
-                return []  # includes the end of a short sound: keep talking
+                return []
             self._state = TurnState.LISTENING
             return [TurnAction("stop_playback", self._turn_id)]
 

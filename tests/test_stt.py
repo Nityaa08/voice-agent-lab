@@ -105,3 +105,24 @@ def test_words_survive_a_cancelled_response():
     assert turns.agent_started_speaking(turns.turn_id)
     buf.clear()  # only once the reply is really playing
     assert buf.text == ""
+
+
+def test_a_backchannel_does_not_prefix_the_next_utterance():
+    stream = FakeSTT(["mm-hm", "cancel it"]).open_stream(RATE)
+    turns, buf = TurnManager(), UtteranceBuffer()
+    turns.on_frame(VADEvent("speech_end", 500, 800), 0)
+    assert turns.agent_started_speaking(1)
+
+    def utterance(ms):
+        for t in stream.send_audio(audio(ms)):
+            buf.add(t)
+        for t in stream.finalize():
+            buf.add(t)
+        for action in turns.on_frame(VADEvent("speech_end", ms, ms + 300), 0):
+            if action.kind == "discard_speech":
+                buf.clear()
+
+    utterance(300)
+    assert turns.agent_finished_speaking(1)
+    utterance(400)
+    assert buf.text == "cancel it"
