@@ -6,6 +6,10 @@ A voice agent is a pipeline: caller audio → voice activity detection → speec
 
 **Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking and the speech-to-text layer are done. The Deepgram adapter is tested against a fake connection only and has not been run against the live service. The rest is on the roadmap below.
 
+## Why this exists
+
+Frameworks such as LiveKit Agents and Pipecat already provide production voice pipelines, and are the sensible choice for shipping a product. This project builds the parts itself so that each trade-off in a phone agent is visible, testable and measured: when the caller is considered finished, what counts as an interruption, what a slow or wrong transcript costs. The target is an agent that holds a phone call, with latency and accuracy reported for it.
+
 ## What works today
 
 `voice_agent_lab.vad` is a streaming, energy-based voice activity detector.
@@ -141,6 +145,21 @@ result.deletions, result.insertions, result.rate    # (1, 1, 0.333...)
 - **Known limit:** barge-in is decided by duration alone. A quick "stop" is ignored, and a speakerphone echo of the agent's voice would trigger it without echo cancellation upstream.
 - **Pure standard library.** The codec and resampler favour clarity over speed (plain Python loops). They are fast enough for one call's real-time audio and are meant to be swapped for NumPy or a C resampler where throughput matters.
 - **Known limit:** an energy threshold cannot tell speech from loud noise, music or breathing. It is the right baseline to measure against. A model-based detector is a planned drop-in behind the same event interface.
+
+## Decisions and alternatives
+
+| Decision | Why | Alternative, and why not yet | Revisit when |
+|---|---|---|---|
+| Energy-based VAD first | No dependencies, every rule is inspectable, gives a baseline | A neural VAD handles noise better but adds a model and a runtime | There is an eval set of noisy calls to compare them on |
+| Fixed silence window for end of turn | Predictable, and the delay is a number that can be logged | Judging from the words or a turn-detection model needs transcripts and labelled examples | Transcripts and evals are in place |
+| Turn logic as a state machine without I/O | Every rule is a plain unit test | Callbacks or tasks inside the class would tie the rules to timing and a transport | Not planned; the async pipeline wraps it |
+| Interruption judged by sound duration | Works before any transcript exists, in any language | Word-based rules can let "stop" through but depend on STT speed and a word list | The pipeline delivers partials during playback |
+| Own mu-law codec | Short and testable; `audioop` was removed in Python 3.13 | A third-party package would be the first runtime dependency | A-law or higher throughput is needed |
+| Own resampler | No dependencies, readable | SciPy or a C resampler is faster and filters better | Load tests show it matters |
+| Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server but there is no server yet | The async pipeline is built |
+| Deepgram over its WebSocket protocol | Small surface, connection can be faked, SDK not required | The vendor SDK tracks protocol changes for you | The protocol handling grows or breaks |
+| Local VAD ends the turn, not the provider's `speech_final` | Same behaviour with any provider and with the fake | Provider endpointing saves a detector but differs between vendors | Evals show the provider's is better |
+| Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
 
