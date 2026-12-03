@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion and turn-taking are done. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking and the speech-to-text layer are done. The Deepgram adapter is tested against a fake connection only and has not been run against the live service. The rest is on the roadmap below.
 
 ## What works today
 
@@ -72,7 +72,61 @@ if turns.agent_started_speaking(turn_id):    # False: stale reply, discard it
 turns.agent_finished_speaking(turn_id)
 ```
 
+`voice_agent_lab.stt` is the speech-to-text interface, independent of any vendor.
+
+- A provider opens a stream; audio is pushed in and `Transcript` results come back, either partial (the current guess, replaced by the next one) or final.
+- `UtteranceBuffer` joins the finals and the latest partial into the caller's words so far.
+- `FakeSTT` returns scripted text as audio arrives, so a pipeline can be tested offline with no key and no network.
+
+```python
+from voice_agent_lab import FakeSTT, StreamingVAD, TurnManager, UtteranceBuffer
+
+stt = FakeSTT(["check my order"]).open_stream(16_000)
+vad, turns, words = StreamingVAD(), TurnManager(), UtteranceBuffer()
+for frame in frames_from_audio_source():
+    for result in stt.send_audio(frame):
+        words.add(result)
+    event = vad.process(frame)
+    if event and event.kind == "speech_end":
+        for result in stt.finalize():       # flush the last words
+            words.add(result)
+    for action in turns.on_frame(event, vad.speech_ms):
+        pipeline.handle(action, words.text)
+
+# later, from the speaking side:
+if turns.agent_started_speaking(turn_id):
+    words.clear()                           # this utterance is now answered
+```
+
+`voice_agent_lab.deepgram` implements that interface over Deepgram's live WebSocket API. The key is read from `DEEPGRAM_API_KEY`, and the connection needs the optional `websockets` package:
+
+```
+pip install -e ".[deepgram]"
+export DEEPGRAM_API_KEY=...
+```
+
+```python
+from voice_agent_lab.deepgram import DeepgramSTT
+
+stt = DeepgramSTT().open_stream(16_000)    # same methods as the fake
+```
+
+`voice_agent_lab.wer` measures transcription accuracy as word error rate, after removing differences in case and punctuation.
+
+```python
+from voice_agent_lab import word_error_rate
+
+result = word_error_rate("I want to cancel my order", "I want cancel my order please")
+result.deletions, result.insertions, result.rate    # (1, 1, 0.333...)
+```
+
 ## Design notes
+
+- **Push audio, poll results.** `send_audio` never waits for the network; only `finalize` and `close` block, each with a time limit. This keeps the interface synchronous and easy to test. It may change when the async pipeline lands.
+- **Words outlive a cancelled response.** The buffer is cleared when a reply starts playing, not when it is requested, so a caller who pauses mid-sentence is answered once, for the whole sentence.
+- **Known limit:** words spoken while the agent is talking (an ignored "mm-hm") are also transcribed. The pipeline must drop them or they will prefix the next utterance; that is not handled yet.
+- **Known limit:** `finalize` stops waiting on Deepgram's `from_finalize` marker, which is not guaranteed. Without it the call takes the full `finalize_timeout_s` (1 s).
+- **Known limit:** word error rate treats "four" and "4" as different words and weighs every word equally.
 
 - **Streaming state machine, not a batch function.** Real calls never hand you the whole recording. `detect_segments` is a thin wrapper over the streaming class, so both paths share one implementation and one set of tests.
 - **Boundaries are back-dated, detection is not.** A `speech_start` is only confirmed after `min_speech_ms`, but its `time_ms` points at where the speech actually began. `detected_at_ms` records when the detector knew.
@@ -86,7 +140,9 @@ turns.agent_finished_speaking(turn_id)
 - [x] Streaming VAD with endpointing
 - [x] Telephony audio: μ-law codec and 8 kHz ↔ 16 kHz resampling
 - [x] Turn manager: listening / thinking / speaking states with barge-in
-- [ ] Provider-agnostic STT, LLM and TTS interfaces with fakes for testing
+- [x] Provider-agnostic STT interface, fake provider, Deepgram adapter and word error rate
+- [ ] Deepgram adapter verified against the live service
+- [ ] Streaming LLM and TTS interfaces with fakes for testing
 - [ ] Sentence chunker so speech starts before the LLM finishes
 - [ ] Async pipeline with cancellation on interruption
 - [ ] Per-stage latency tracing (p50 / p95)

@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voice-agent-lab"
 version = "0.1.0"
-description = "Building blocks for a real-time voice agent: streaming VAD, endpointing, turn-taking and latency measurement."
+description = "Building blocks for a real-time voice agent: streaming VAD, endpointing, turn-taking and speech-to-text."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+deepgram = ["websockets>=14"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

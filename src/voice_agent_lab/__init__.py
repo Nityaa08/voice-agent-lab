@@ -1,5 +1,6 @@
 """Building blocks for a real-time voice agent."""
 
+from .stt import FakeSTT, STTError, STTProvider, STTStream, Transcript, UtteranceBuffer
 from .telephony import (
     FrameChunker,
     mulaw_decode,
@@ -10,21 +11,32 @@ from .telephony import (
 )
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
 from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
+from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 
 __all__ = [
+    "FakeSTT",
     "FrameChunker",
+    "STTError",
+    "STTProvider",
+    "STTStream",
     "StreamingVAD",
     "TurnAction",
     "TurnConfig",
     "TurnManager",
+    "Transcript",
     "TurnState",
+    "UtteranceBuffer",
     "VADConfig",
     "VADEvent",
+    "WERResult",
+    "corpus_wer",
     "detect_segments",
     "mulaw_decode",
     "mulaw_encode",
+    "normalize_words",
     "pcm16k_to_phone",
     "phone_to_pcm16k",
     "resample",
     "rms_dbfs",
+    "word_error_rate",
 ]
