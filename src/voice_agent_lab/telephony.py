@@ -6,7 +6,8 @@ want 16 kHz, 16-bit PCM. This module converts between the two worlds using
 only the standard library:
 
 * :func:`mulaw_encode` / :func:`mulaw_decode` - 16-bit PCM <-> 8-bit mu-law.
-* :func:`resample` - rate conversion with a low-pass filter when downsampling.
+* :func:`resample` / :class:`StreamingResampler` - rate conversion with a
+  low-pass filter when downsampling, for whole clips or live audio.
 * :class:`FrameChunker` - turns arbitrarily sized network packets into the
   fixed-size frames the VAD expects.
 """
@@ -80,53 +81,101 @@ def _lowpass_taps(cutoff: float, num_taps: int) -> list[float]:
     return [t / total for t in taps]
 
 
-def _fir_filter(samples: Sequence[int], taps: Sequence[float]) -> list[float]:
-    """Zero-phase FIR filtering: output is aligned with the input, edges padded with zeros."""
-    half = len(taps) // 2
-    n = len(samples)
-    out = []
-    for i in range(n):
+class StreamingResampler:
+    """Resample audio that arrives in pieces.
+
+    Resampling each network frame on its own distorts every frame boundary,
+    because the filter and the interpolation need neighbouring samples that
+    are in the next frame. This class keeps those samples, so the joined output
+    of :meth:`push` and :meth:`flush` equals :func:`resample` on the whole
+    signal. The price is that a few samples wait for the next push: 2 ms going
+    from 16 kHz to 8 kHz, 0.125 ms going from 8 kHz to 16 kHz.
+
+    Use one instance per direction of a call.
+    """
+
+    def __init__(self, src_rate: int, dst_rate: int) -> None:
+        if src_rate <= 0 or dst_rate <= 0:
+            raise ValueError("sample rates must be positive")
+        self.src_rate = src_rate
+        self.dst_rate = dst_rate
+        # cutoff at 90% of the new Nyquist leaves a little room for filter roll-off
+        self._taps = (
+            _lowpass_taps(cutoff=0.45 * dst_rate / src_rate, num_taps=63)
+            if dst_rate < src_rate
+            else []
+        )
+        self._reset()
+
+    def _reset(self) -> None:
+        self._history: list[int] = []
+        self._dropped = 0  # input samples no longer held
+        self._produced = 0  # output samples returned so far
+
+    @property
+    def buffered_samples(self) -> int:
+        return len(self._history)
+
+    def push(self, samples: Sequence[int]) -> list[int]:
+        """Add input and return every output sample that can now be computed."""
+        if self.src_rate == self.dst_rate:
+            return list(samples)
+        self._history.extend(samples)
+        return self._emit(final=False)
+
+    def flush(self) -> list[int]:
+        """Return the samples still waiting at end of stream and start over."""
+        out = self._emit(final=True) if self._history else []
+        self._reset()
+        return out
+
+    def _filtered(self, index: int) -> float:
+        """Input sample ``index`` after the low-pass filter (zeros beyond the edges)."""
+        local = index - self._dropped
+        if not self._taps:
+            return self._history[local]
+        first = local - len(self._taps) // 2
         acc = 0.0
-        for k, tap in enumerate(taps):
-            j = i + k - half
-            if 0 <= j < n:
-                acc += tap * samples[j]
-        out.append(acc)
-    return out
+        for k, tap in enumerate(self._taps):
+            if 0 <= first + k < len(self._history):
+                acc += tap * self._history[first + k]
+        return acc
+
+    def _emit(self, final: bool) -> list[int]:
+        received = self._dropped + len(self._history)
+        half = len(self._taps) // 2
+        total = received * self.dst_rate // self.src_rate
+        step = self.src_rate / self.dst_rate
+        out: list[int] = []
+        while self._produced < total:
+            pos = self._produced * step
+            lo = min(int(pos), received - 1)
+            hi = min(lo + 1, received - 1)
+            if not final and (int(pos) + 1 + half >= received):
+                break  # needs input that has not arrived yet
+            low = self._filtered(lo)
+            value = low + (self._filtered(hi) - low) * (pos - lo)
+            out.append(max(-32768, min(32767, round(value))))
+            self._produced += 1
+        unused = int(self._produced * step) - half - self._dropped
+        if unused > 0:
+            del self._history[:unused]
+            self._dropped += unused
+        return out
 
 
 def resample(samples: Sequence[int], src_rate: int, dst_rate: int) -> list[int]:
-    """Convert ``samples`` from ``src_rate`` to ``dst_rate`` (Hz).
+    """Convert a complete signal from ``src_rate`` to ``dst_rate`` (Hz).
 
     Downsampling first removes everything above the new Nyquist frequency
     (half of ``dst_rate``); without that, high frequencies would fold back into
     the audible band as aliasing. Output points are then read off by linear
     interpolation. Upsampling needs no filter, it only interpolates.
+
+    For audio that arrives in pieces use :class:`StreamingResampler`.
     """
-    if src_rate <= 0 or dst_rate <= 0:
-        raise ValueError("sample rates must be positive")
-    if not samples:
-        return []
-    if src_rate == dst_rate:
-        return list(samples)
-
-    source: Sequence[float] = samples
-    if dst_rate < src_rate:
-        # cutoff at 90% of the new Nyquist leaves a little room for filter roll-off
-        taps = _lowpass_taps(cutoff=0.45 * dst_rate / src_rate, num_taps=63)
-        source = _fir_filter(samples, taps)
-
-    out_len = len(samples) * dst_rate // src_rate
-    step = src_rate / dst_rate
-    out: list[int] = []
-    last = len(source) - 1
-    for i in range(out_len):
-        pos = i * step
-        lo = min(int(pos), last)
-        hi = min(lo + 1, last)
-        value = source[lo] + (source[hi] - source[lo]) * (pos - lo)
-        out.append(max(-32768, min(32767, round(value))))
-    return out
+    resampler = StreamingResampler(src_rate, dst_rate)
+    return resampler.push(samples) + resampler.flush()
 
 
 class FrameChunker:
@@ -167,10 +216,10 @@ class FrameChunker:
 
 
 def phone_to_pcm16k(mulaw_bytes: bytes) -> list[int]:
-    """8 kHz mu-law from the phone network -> 16 kHz 16-bit PCM for speech models."""
+    """8 kHz mu-law -> 16 kHz PCM, for a complete clip (see :class:`StreamingResampler`)."""
     return resample(mulaw_decode(mulaw_bytes), 8_000, 16_000)
 
 
 def pcm16k_to_phone(samples: Iterable[int]) -> bytes:
-    """16 kHz 16-bit PCM from TTS -> 8 kHz mu-law for the phone network."""
+    """16 kHz PCM -> 8 kHz mu-law, for a complete clip (see :class:`StreamingResampler`)."""
     return mulaw_encode(resample(list(samples), 16_000, 8_000))

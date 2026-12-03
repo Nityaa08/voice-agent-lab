@@ -3,6 +3,7 @@
 from .stt import FakeSTT, STTError, STTProvider, STTStream, Transcript, UtteranceBuffer
 from .telephony import (
     FrameChunker,
+    StreamingResampler,
     mulaw_decode,
     mulaw_encode,
     pcm16k_to_phone,
@@ -19,6 +20,7 @@ __all__ = [
     "STTError",
     "STTProvider",
     "STTStream",
+    "StreamingResampler",
     "StreamingVAD",
     "TurnAction",
     "TurnConfig",

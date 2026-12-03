@@ -4,6 +4,7 @@ import pytest
 
 from voice_agent_lab.telephony import (
     FrameChunker,
+    StreamingResampler,
     bytes_to_pcm16,
     mulaw_decode,
     mulaw_decode_sample,
@@ -195,3 +196,45 @@ def test_phone_stream_feeds_the_vad_in_20ms_frames():
     assert [e.kind for e in events] == ["speech_start", "speech_end"]
     assert events[0].time_ms == pytest.approx(200, abs=40)
     assert events[1].time_ms == pytest.approx(600, abs=40)
+
+
+def sine(freq, rate, ms=200, amplitude=8000):
+    return [round(amplitude * math.sin(2 * math.pi * freq * i / rate)) for i in range(rate * ms // 1000)]
+
+
+@pytest.mark.parametrize("src, dst", [(16_000, 8_000), (8_000, 16_000), (44_100, 16_000), (8_000, 8_000)])
+@pytest.mark.parametrize("chunk", [1, 7, 160, 1000])
+def test_streaming_resampler_matches_resampling_the_whole_signal(src, dst, chunk):
+    samples = sine(440, src, ms=60)
+    resampler = StreamingResampler(src, dst)
+    out = []
+    for offset in range(0, len(samples), chunk):
+        out += resampler.push(samples[offset : offset + chunk])
+    out += resampler.flush()
+    assert out == resample(samples, src, dst)
+
+
+@pytest.mark.parametrize("src, dst, held", [(16_000, 8_000, 16), (8_000, 16_000, 2)])
+def test_streaming_resampler_holds_back_only_what_it_needs(src, dst, held):
+    frame = src // 50
+    assert len(StreamingResampler(src, dst).push([0] * frame)) == dst // 50 - held
+
+
+def test_streaming_resampler_keeps_bounded_history():
+    resampler = StreamingResampler(16_000, 8_000)
+    for _ in range(100):
+        resampler.push([0] * 320)
+    assert resampler.buffered_samples < 100
+
+
+def test_streaming_resampler_starts_over_after_flush():
+    resampler = StreamingResampler(8_000, 16_000)
+    samples = sine(440, 8_000, ms=20)
+    first = resampler.push(samples) + resampler.flush()
+    assert resampler.push(samples) + resampler.flush() == first
+    assert resampler.flush() == []
+
+
+def test_streaming_resampler_rejects_bad_rates():
+    with pytest.raises(ValueError):
+        StreamingResampler(0, 8_000)

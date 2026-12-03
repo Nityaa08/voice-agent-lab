@@ -37,16 +37,20 @@ $ python -m voice_agent_lab.vad call.wav --min-silence-ms 400
 
 - G.711 μ-law encoder and decoder (8-bit companded ↔ 16-bit PCM), checked against reference byte values and a round-trip error bound.
 - `resample` converts between sample rates. Downsampling applies a windowed-sinc low-pass filter first, so content above the new Nyquist frequency is removed instead of aliasing into the speech band; upsampling interpolates linearly.
+- `StreamingResampler` does the same conversion on live audio. Resampling each packet on its own distorts every packet boundary (2 to 5% RMS error on test tones with 20 ms packets); keeping the neighbouring samples makes the output identical to converting the whole signal, for at most 2 ms of delay.
 - `FrameChunker` re-slices packets of arbitrary size into fixed frames (for example 160 bytes = 20 ms of 8 kHz μ-law), keeping the remainder between pushes.
-- `phone_to_pcm16k` / `pcm16k_to_phone` compose these for the two directions of a call.
+- `phone_to_pcm16k` / `pcm16k_to_phone` compose codec and resampling for complete clips.
 
 ```python
-from voice_agent_lab import FrameChunker, StreamingVAD, phone_to_pcm16k
+from voice_agent_lab import FrameChunker, StreamingResampler, StreamingVAD, mulaw_decode
+from voice_agent_lab.telephony import bytes_to_pcm16, pcm16_to_bytes
 
-chunker, vad = FrameChunker(160), StreamingVAD()
-for packet in packets_from_the_network():      # any size
-    for frame in chunker.push(packet):         # 20 ms of 8 kHz mu-law
-        event = vad.process(phone_to_pcm16k(frame))
+up, vad = StreamingResampler(8_000, 16_000), StreamingVAD()
+chunker = FrameChunker(640)                    # 20 ms of 16 kHz 16-bit PCM
+for packet in packets_from_the_network():      # 8 kHz mu-law, any size
+    pcm = up.push(mulaw_decode(packet))
+    for frame in chunker.push(pcm16_to_bytes(pcm)):
+        event = vad.process(bytes_to_pcm16(frame))
 ```
 
 `voice_agent_lab.turn` decides who has the floor: `LISTENING`, `THINKING` or `SPEAKING`.
