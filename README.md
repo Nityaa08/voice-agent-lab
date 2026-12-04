@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking and the speech-to-text layer are done. The Deepgram adapter is tested against a fake connection only and has not been run against the live service. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer and streaming model replies with sentence chunking are done. The Deepgram and Chat Completions adapters are tested against fakes (and, for Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -131,7 +131,43 @@ result = word_error_rate("I want to cancel my order", "I want cancel my order pl
 result.deletions, result.insertions, result.rate    # (1, 1, 0.333...)
 ```
 
+`voice_agent_lab.llm` is the chat-model interface, and `voice_agent_lab.chunker` turns its stream into speakable sentences so synthesis can start before the reply is finished.
+
+- A provider takes the messages so far and yields text deltas. Closing the iterator abandons the reply.
+- `speakable_chunks` yields each sentence once the next character shows it has ended, so "3.50", "example.com" and "Dr. Rao" stay whole. It also splits on the Hindi danda and Chinese full stops.
+- A sentence longer than `max_chars` (default 200) is cut at a clause break or a space.
+- A reply that fails or is cut off raises `LLMError`; the unfinished sentence is never yielded.
+- `FakeLLM` streams scripted replies word by word for offline tests.
+
+```python
+from voice_agent_lab import FakeLLM, Message, speakable_chunks
+
+llm = FakeLLM(["Your order shipped today. It should arrive on Monday."])
+for sentence in speakable_chunks(llm.stream([Message("user", "where is my order?")])):
+    print(sentence)      # "Your order shipped today."  then  "It should arrive on Monday."
+```
+
+`voice_agent_lab.chat_completions` is a standard-library adapter for servers that speak the Chat Completions protocol. The key is read from `LLM_API_KEY` and sent only to the configured `base_url`, which must use HTTPS unless it is on this machine. Redirects are refused.
+
+```python
+from voice_agent_lab.chat_completions import ChatCompletionsConfig, ChatCompletionsLLM
+
+# hosted: export LLM_API_KEY=...
+llm = ChatCompletionsLLM(ChatCompletionsConfig(model="<model name>", max_tokens=150))
+
+# a local server such as Ollama, no key needed
+llm = ChatCompletionsLLM(ChatCompletionsConfig(
+    model="<model name>", base_url="http://localhost:11434/v1",
+    max_tokens=150, max_tokens_field="max_tokens",
+))
+```
+
 ## Design notes
+
+- **Sentences, not tokens or whole replies.** Waiting for the full reply adds its whole generation time to the silence; sending single tokens to synthesis loses intonation.
+- **A cut-off reply is an error.** A reply stopped by the token limit or a dropped stream raises, so a half sentence is not spoken as if it were complete. Sentences already yielded have been released, and the pipeline has to decide what to say next.
+- **Known limit:** sentence splitting uses rules and a short English abbreviation list, so "approx. five" is split and a sentence ending "plan B." joins the next.
+- **Known limit:** the model stream is synchronous. It cannot be cancelled while waiting for the next delta, and `timeout_s` limits each wait, not the whole reply.
 
 - **Push audio, poll results.** `send_audio` never waits for the network; only `finalize` and `close` block, each with a time limit. This keeps the interface synchronous and easy to test. It may change when the async pipeline lands.
 - **Words outlive a cancelled response.** The buffer is cleared when a reply starts playing, not when it is requested, so a caller who pauses mid-sentence is answered once, for the whole sentence.
@@ -159,6 +195,9 @@ result.deletions, result.insertions, result.rate    # (1, 1, 0.333...)
 | Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server but there is no server yet | The async pipeline is built |
 | Deepgram over its WebSocket protocol | Small surface, connection can be faked, SDK not required | The vendor SDK tracks protocol changes for you | The protocol handling grows or breaks |
 | Local VAD ends the turn, not the provider's `speech_final` | Same behaviour with any provider and with the fake | Provider endpointing saves a detector but differs between vendors | Evals show the provider's is better |
+| Chat Completions protocol for the first model adapter | Accepted by hosted and local model servers, so the model can be swapped by configuration | Vendor-specific APIs and SDKs expose newer features; OpenAI recommends its Responses API for new projects | A needed feature is missing from the protocol |
+| `urllib` for HTTP streaming | No dependencies, and tested against a real local server | `httpx` offers async and connection reuse, which cuts connection setup time on each turn | The async pipeline or latency traces call for it |
+| Rule-based sentence chunker | Predictable, adds no model, testable character by character | An NLP sentence tokenizer handles more abbreviations but adds a dependency and still needs buffering for streams | Wrong splits are heard in evals |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -168,8 +207,10 @@ result.deletions, result.insertions, result.rate    # (1, 1, 0.333...)
 - [x] Turn manager: listening / thinking / speaking states with barge-in
 - [x] Provider-agnostic STT interface, fake provider, Deepgram adapter and word error rate
 - [ ] Deepgram adapter verified against the live service
-- [ ] Streaming LLM and TTS interfaces with fakes for testing
-- [ ] Sentence chunker so speech starts before the LLM finishes
+- [x] Streaming LLM interface, fake provider and Chat Completions adapter
+- [x] Sentence chunker so speech starts before the LLM finishes
+- [ ] Chat Completions adapter verified against a live model server
+- [ ] TTS interface with a fake for testing, and text normalisation
 - [ ] Async pipeline with cancellation on interruption
 - [ ] Per-stage latency tracing (p50 / p95)
 - [ ] Simulated-caller eval harness (word error rate, task completion)
