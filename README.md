@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer and streaming model replies with sentence chunking are done. The Deepgram and Chat Completions adapters are tested against fakes (and, for Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation and the text-to-speech layer are done. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -162,7 +162,51 @@ llm = ChatCompletionsLLM(ChatCompletionsConfig(
 ))
 ```
 
+`voice_agent_lab.normalize` rewrites text the way it should be said, before it is synthesised.
+
+- Money in dollars and rupees (rupees use lakh and crore), numeric dates, clock times, percentages, ordinals, plain numbers, `+` phone numbers and long digit strings, and the markdown chat models tend to add.
+- `12/03` is read day first by default; `NormalizerConfig(date_order="MDY")` reads it month first.
+- What is not recognised is left as written rather than half rewritten: `$5-10`, `version 3.11.4`, `24/7`.
+
+```python
+from voice_agent_lab import normalize_for_speech
+
+normalize_for_speech("$1,234.50 is due on 12/03.")
+# "one thousand two hundred thirty-four dollars and fifty cents is due on March twelfth."
+```
+
+`voice_agent_lab.tts` is the text-to-speech interface.
+
+- A provider takes a piece of text and yields 16-bit PCM chunks, so playback can start before synthesis finishes. Closing the iterator abandons the audio.
+- `speak` takes sentences, normalises each, and yields audio labelled with the sentence it belongs to. Closing it also closes the sentence source, which stops the model.
+- `FakeTTS` returns a tone whose length follows the text, for offline tests.
+
+```python
+from voice_agent_lab import FakeLLM, FakeTTS, Message, speak, speakable_chunks
+
+llm = FakeLLM(["Your refund of Rs. 1,250 is approved. Expect it by 12/03."])
+sentences = speakable_chunks(llm.stream([Message("user", "where is my refund?")]))
+for piece in speak(sentences, FakeTTS(), sample_rate=8_000):
+    print(piece.index, len(piece.samples), piece.text)    # piece.samples is the audio to play
+```
+
+`voice_agent_lab.deepgram_tts` implements that interface over Deepgram's speech HTTP API using the standard library. The key is read from `DEEPGRAM_API_KEY`.
+
+```python
+from voice_agent_lab.deepgram_tts import DeepgramTTS
+
+tts = DeepgramTTS()    # export DEEPGRAM_API_KEY=... first
+for samples in tts.synthesize("Your order has shipped.", sample_rate=8_000):
+    play(samples)
+```
+
 ## Design notes
+
+- **Normalise in the pipeline, not in the provider.** The words are the same whichever synthesiser is used, and the rules can be tested. Some services normalise text themselves, which makes this a second pass over text that no longer needs it.
+- **One request per sentence.** It matches what the chunker produces and makes interruption cheap, at the cost of a request per sentence and no intonation carried across sentences.
+- **Short audio is an error.** A dropped connection, a half sample or an empty reply raises `TTSError` instead of playing as a clipped sentence.
+- **Known limit:** the normaliser speaks English only, needs `+` to recognise a phone number, and reads a bare `2026` as a quantity.
+- **Known limit:** synthesis is synchronous, like the model stream: nothing can interrupt it while it waits for the next bytes.
 
 - **Sentences, not tokens or whole replies.** Waiting for the full reply adds its whole generation time to the silence; sending single tokens to synthesis loses intonation.
 - **A cut-off reply is an error.** A reply stopped by the token limit or a dropped stream raises, so a half sentence is not spoken as if it were complete. Sentences already yielded have been released, and the pipeline has to decide what to say next.
@@ -198,6 +242,9 @@ llm = ChatCompletionsLLM(ChatCompletionsConfig(
 | Chat Completions protocol for the first model adapter | Accepted by hosted and local model servers, so the model can be swapped by configuration | Vendor-specific APIs and SDKs expose newer features; OpenAI recommends its Responses API for new projects | A needed feature is missing from the protocol |
 | `urllib` for HTTP streaming | No dependencies, and tested against a real local server | `httpx` offers async and connection reuse, which cuts connection setup time on each turn | The async pipeline or latency traces call for it |
 | Rule-based sentence chunker | Predictable, adds no model, testable character by character | An NLP sentence tokenizer handles more abbreviations but adds a dependency and still needs buffering for streams | Wrong splits are heard in evals |
+| Rule-based text normalisation here | Same words for every provider, testable, no dependency | The provider's own normaliser needs no code but differs between vendors; a grammar-based normaliser covers more languages and cases but is a heavy dependency | Evals show mispronunciations the rules miss |
+| Deepgram's HTTP API for synthesis | One request per sentence, works with the standard library | Its WebSocket API reuses one connection across sentences but needs a WebSocket client and flush handling | Latency traces show connection setup matters |
+| TTS yields PCM samples | Same audio type as the rest of the code | Asking the provider for 8 kHz mu-law skips a conversion on phone calls | The telephony endpoint is built |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -210,7 +257,9 @@ llm = ChatCompletionsLLM(ChatCompletionsConfig(
 - [x] Streaming LLM interface, fake provider and Chat Completions adapter
 - [x] Sentence chunker so speech starts before the LLM finishes
 - [ ] Chat Completions adapter verified against a live model server
-- [ ] TTS interface with a fake for testing, and text normalisation
+- [x] TTS interface with a fake for testing, and text normalisation
+- [x] Deepgram text-to-speech adapter
+- [ ] Deepgram text-to-speech adapter verified against the live service
 - [ ] Async pipeline with cancellation on interruption
 - [ ] Per-stage latency tracing (p50 / p95)
 - [ ] Simulated-caller eval harness (word error rate, task completion)

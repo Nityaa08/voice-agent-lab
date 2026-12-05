@@ -18,13 +18,9 @@ import os
 from dataclasses import dataclass
 from http.client import HTTPException
 from typing import Callable, Iterator, Protocol, Sequence
-from urllib.error import HTTPError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from ._http import StatusError, is_local, post, require_secure
 from .llm import LLMError, Message
-
-_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class Response(Protocol):
@@ -49,9 +45,7 @@ class ChatCompletionsConfig:
     timeout_s: float = 10.0  # longest wait for the connection or the next data
 
     def __post_init__(self) -> None:
-        parts = urlsplit(self.base_url)
-        if parts.scheme != "https" and not (parts.scheme == "http" and self.is_local):
-            raise ValueError("base_url must use https (http is allowed only for localhost)")
+        require_secure(self.base_url)
         if self.max_tokens is not None and self.max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
         if self.timeout_s <= 0:
@@ -59,31 +53,18 @@ class ChatCompletionsConfig:
 
     @property
     def is_local(self) -> bool:
-        return urlsplit(self.base_url).hostname in _LOCAL_HOSTS
+        return is_local(self.base_url)
 
     @property
     def url(self) -> str:
         return self.base_url.rstrip("/") + "/chat/completions"
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    """A redirect would carry the key to another address, so treat it as an error."""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _urllib_send(url: str, headers: dict[str, str], body: bytes, timeout_s: float) -> Response:
-    handlers: list = [_NoRedirect()]
-    if urlsplit(url).hostname in _LOCAL_HOSTS:
-        handlers.append(ProxyHandler({}))  # never route local traffic through a proxy
-    request = Request(url, data=body, headers=headers, method="POST")
     try:
-        return build_opener(*handlers).open(request, timeout=timeout_s)
-    except HTTPError as error:
-        with error:
-            detail = error.read(500).decode("utf-8", "replace")
-        raise LLMError(f"HTTP {error.code} from the model server: {detail}") from error
+        return post(url, headers, body, timeout_s)
+    except StatusError as error:
+        raise LLMError(f"HTTP {error.code} from the model server: {error.detail}") from error
 
 
 class ChatCompletionsLLM:

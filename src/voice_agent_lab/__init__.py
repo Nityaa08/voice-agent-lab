@@ -2,6 +2,7 @@
 
 from .chunker import SentenceChunker, speakable_chunks
 from .llm import FakeLLM, LLMError, LLMProvider, Message
+from .normalize import NormalizerConfig, normalize_for_speech
 from .stt import FakeSTT, STTError, STTProvider, STTStream, Transcript, UtteranceBuffer
 from .telephony import (
     FrameChunker,
@@ -12,6 +13,7 @@ from .telephony import (
     phone_to_pcm16k,
     resample,
 )
+from .tts import FakeTTS, SpeechChunk, TTSError, TTSProvider, speak
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
 from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
 from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
@@ -19,16 +21,21 @@ from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 __all__ = [
     "FakeLLM",
     "FakeSTT",
+    "FakeTTS",
     "FrameChunker",
     "LLMError",
     "LLMProvider",
     "Message",
+    "NormalizerConfig",
     "SentenceChunker",
+    "SpeechChunk",
     "STTError",
     "STTProvider",
     "STTStream",
     "StreamingResampler",
     "StreamingVAD",
+    "TTSError",
+    "TTSProvider",
     "TurnAction",
     "TurnConfig",
     "TurnManager",
@@ -42,11 +49,13 @@ __all__ = [
     "detect_segments",
     "mulaw_decode",
     "mulaw_encode",
+    "normalize_for_speech",
     "normalize_words",
     "pcm16k_to_phone",
     "phone_to_pcm16k",
     "resample",
     "rms_dbfs",
+    "speak",
     "speakable_chunks",
     "word_error_rate",
 ]
