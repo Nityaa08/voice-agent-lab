@@ -103,3 +103,23 @@ def test_a_synthesis_failure_reaches_the_caller_and_closes_the_source():
     with pytest.raises(TTSError):
         list(speak(source, Broken(), 8_000))
     assert closed == [True]
+
+
+def test_speak_can_mark_where_each_sentence_ends_before_asking_for_the_next():
+    pulled = []
+
+    def sentences():
+        for sentence in ["One.", "Two."]:
+            pulled.append(sentence)
+            yield sentence
+
+    audio = speak(sentences(), FakeTTS(), 8_000, mark_ends=True)
+    seen = []
+    for piece in audio:
+        seen.append((piece.index, piece.end, bool(piece.samples)))
+        if piece.end and piece.index == 0:
+            assert pulled == ["One."]  # known to be over without waiting for the model
+
+    ends = [entry for entry in seen if entry[1]]
+    assert ends == [(0, True, False), (1, True, False)]
+    assert seen[-1] == (1, True, False)

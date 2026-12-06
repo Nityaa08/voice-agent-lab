@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation and the text-to-speech layer are done. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer and the async pipeline that joins them are done. The pipeline has been run with the fake providers only. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -200,20 +200,62 @@ for samples in tts.synthesize("Your order has shipped.", sample_rate=8_000):
     play(samples)
 ```
 
+`voice_agent_lab.pipeline` joins the stages into one call.
+
+- `VoicePipeline` reads caller frames while a separate task plays the reply, so the caller can interrupt at any point.
+- The model and synthesiser run in a worker thread (`voice_agent_lab.bridge.ThreadedStream`) and stay at most `queue_chunks` ahead of playback.
+- Interruption cancels the reply, clears audio not yet heard and closes the model and synthesis streams.
+- `history` keeps only the sentences the caller heard in full.
+- Audio goes to any object with `async play(samples)` and `clear()`; `FakeOutput` records it.
+
+```python
+import asyncio
+
+from voice_agent_lab import (
+    FakeLLM, FakeOutput, FakeSTT, FakeTTS, PipelineConfig, VoicePipeline,
+)
+
+async def caller():                        # 600 ms of sound, then silence
+    for frame in [[10_000] * 320] * 30 + [[0] * 320] * 20:
+        await asyncio.sleep(0.02)          # frames arrive as on a live call
+        yield frame
+
+async def main():
+    pipeline = VoicePipeline(
+        FakeSTT(["where is my order"]),
+        FakeLLM(["It shipped today. Expect it Monday."]),
+        FakeTTS(),
+        FakeOutput(speed=1.0),             # playback takes as long as the audio
+        PipelineConfig(system_prompt="Answer briefly."),
+        on_event=lambda event: print(event.kind, event.turn_id),
+    )
+    await pipeline.run(caller())
+    print([message.content for message in pipeline.history])
+
+asyncio.run(main())
+```
+
 ## Design notes
+
+- **Threads around the providers.** The provider interfaces stay plain iterators, so adapters stay simple and testable. The cost is a thread per reply, and a blocked read cannot be interrupted.
+- **Playback paces generation.** A bounded queue stops the model and synthesiser running far ahead, which limits what is wasted when the caller interrupts.
+- **History records what was heard.** A sentence counts once all its audio has played; one cut off part way is left out.
+- **Known limit:** caller audio waits while speech-to-text finalises (up to 1 s with the Deepgram adapter).
+- **Known limit:** a failed reply is reported as an event and the caller hears nothing.
+- **Known limit:** `play` returning is taken to mean the audio was heard. A real transport has to confirm that, and may need audio sent ahead to avoid gaps.
 
 - **Normalise in the pipeline, not in the provider.** The words are the same whichever synthesiser is used, and the rules can be tested. Some services normalise text themselves, which makes this a second pass over text that no longer needs it.
 - **One request per sentence.** It matches what the chunker produces and makes interruption cheap, at the cost of a request per sentence and no intonation carried across sentences.
 - **Short audio is an error.** A dropped connection, a half sample or an empty reply raises `TTSError` instead of playing as a clipped sentence.
 - **Known limit:** the normaliser speaks English only, needs `+` to recognise a phone number, and reads a bare `2026` as a quantity.
-- **Known limit:** synthesis is synchronous, like the model stream: nothing can interrupt it while it waits for the next bytes.
+- **Known limit:** synthesis is a blocking iterator, like the model stream: nothing can interrupt it while it waits for the next bytes.
 
 - **Sentences, not tokens or whole replies.** Waiting for the full reply adds its whole generation time to the silence; sending single tokens to synthesis loses intonation.
 - **A cut-off reply is an error.** A reply stopped by the token limit or a dropped stream raises, so a half sentence is not spoken as if it were complete. Sentences already yielded have been released, and the pipeline has to decide what to say next.
 - **Known limit:** sentence splitting uses rules and a short English abbreviation list, so "approx. five" is split and a sentence ending "plan B." joins the next.
-- **Known limit:** the model stream is synchronous. It cannot be cancelled while waiting for the next delta, and `timeout_s` limits each wait, not the whole reply.
+- **Known limit:** the model stream is a blocking iterator. It cannot be cancelled while waiting for the next delta, and `timeout_s` limits each wait, not the whole reply.
 
-- **Push audio, poll results.** `send_audio` never waits for the network; only `finalize` and `close` block, each with a time limit. This keeps the interface synchronous and easy to test. It may change when the async pipeline lands.
+- **Push audio, poll results.** `send_audio` never waits for the network; only `finalize` and `close` block, each with a time limit. This keeps the interface synchronous and easy to test. The pipeline runs `finalize` in a thread.
 - **Words outlive a cancelled response.** The buffer is cleared when a reply starts playing, not when it is requested, so a caller who pauses mid-sentence is answered once, for the whole sentence.
 - **Short sounds are dropped by action, not by word list.** `discard_speech` works in any language and needs no transcript. A short "stop" is dropped along with "mm-hm", and a result that arrives after `finalize` has timed out can still slip into the next utterance.
 - **Known limit:** `finalize` stops waiting on Deepgram's `from_finalize` marker, which is not guaranteed. Without it the call takes the full `finalize_timeout_s` (1 s).
@@ -236,11 +278,13 @@ for samples in tts.synthesize("Your order has shipped.", sample_rate=8_000):
 | Interruption judged by sound duration | Works before any transcript exists, in any language | Word-based rules can let "stop" through but depend on STT speed and a word list | The pipeline delivers partials during playback |
 | Own mu-law codec | Short and testable; `audioop` was removed in Python 3.13 | A third-party package would be the first runtime dependency | A-law or higher throughput is needed |
 | Own resampler | No dependencies, readable | SciPy or a C resampler is faster and filters better | Load tests show it matters |
-| Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server but there is no server yet | The async pipeline is built |
+| Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server but there is no server yet | The server is built, or latency traces show the wait on `finalize` |
+| Blocking provider iterators bridged to asyncio by a thread | One interface for every adapter, standard library only | Async clients can be cancelled mid-read, but need async libraries and a second interface | Blocked reads or thread count matter under load |
+| `asyncio` queue and tasks written here | The cancellation rules are visible and tested | Frameworks such as Pipecat and LiveKit Agents provide this | Shipping a product rather than studying one |
 | Deepgram over its WebSocket protocol | Small surface, connection can be faked, SDK not required | The vendor SDK tracks protocol changes for you | The protocol handling grows or breaks |
 | Local VAD ends the turn, not the provider's `speech_final` | Same behaviour with any provider and with the fake | Provider endpointing saves a detector but differs between vendors | Evals show the provider's is better |
 | Chat Completions protocol for the first model adapter | Accepted by hosted and local model servers, so the model can be swapped by configuration | Vendor-specific APIs and SDKs expose newer features; OpenAI recommends its Responses API for new projects | A needed feature is missing from the protocol |
-| `urllib` for HTTP streaming | No dependencies, and tested against a real local server | `httpx` offers async and connection reuse, which cuts connection setup time on each turn | The async pipeline or latency traces call for it |
+| `urllib` for HTTP streaming | No dependencies, and tested against a real local server | `httpx` offers async and connection reuse, which cuts connection setup time on each turn | Latency traces call for it |
 | Rule-based sentence chunker | Predictable, adds no model, testable character by character | An NLP sentence tokenizer handles more abbreviations but adds a dependency and still needs buffering for streams | Wrong splits are heard in evals |
 | Rule-based text normalisation here | Same words for every provider, testable, no dependency | The provider's own normaliser needs no code but differs between vendors; a grammar-based normaliser covers more languages and cases but is a heavy dependency | Evals show mispronunciations the rules miss |
 | Deepgram's HTTP API for synthesis | One request per sentence, works with the standard library | Its WebSocket API reuses one connection across sentences but needs a WebSocket client and flush handling | Latency traces show connection setup matters |
@@ -260,7 +304,7 @@ for samples in tts.synthesize("Your order has shipped.", sample_rate=8_000):
 - [x] TTS interface with a fake for testing, and text normalisation
 - [x] Deepgram text-to-speech adapter
 - [ ] Deepgram text-to-speech adapter verified against the live service
-- [ ] Async pipeline with cancellation on interruption
+- [x] Async pipeline with cancellation on interruption
 - [ ] Per-stage latency tracing (p50 / p95)
 - [ ] Simulated-caller eval harness (word error rate, task completion)
 - [ ] FastAPI WebSocket server and telephony webhook

@@ -1,8 +1,10 @@
 """Building blocks for a real-time voice agent."""
 
+from .bridge import ThreadedStream
 from .chunker import SentenceChunker, speakable_chunks
 from .llm import FakeLLM, LLMError, LLMProvider, Message
 from .normalize import NormalizerConfig, normalize_for_speech
+from .pipeline import AudioOutput, FakeOutput, PipelineConfig, PipelineEvent, VoicePipeline
 from .stt import FakeSTT, STTError, STTProvider, STTStream, Transcript, UtteranceBuffer
 from .telephony import (
     FrameChunker,
@@ -19,6 +21,8 @@ from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
 from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 
 __all__ = [
+    "AudioOutput",
+    "FakeOutput",
     "FakeLLM",
     "FakeSTT",
     "FakeTTS",
@@ -27,6 +31,8 @@ __all__ = [
     "LLMProvider",
     "Message",
     "NormalizerConfig",
+    "PipelineConfig",
+    "PipelineEvent",
     "SentenceChunker",
     "SpeechChunk",
     "STTError",
@@ -34,6 +40,7 @@ __all__ = [
     "STTStream",
     "StreamingResampler",
     "StreamingVAD",
+    "ThreadedStream",
     "TTSError",
     "TTSProvider",
     "TurnAction",
@@ -44,6 +51,7 @@ __all__ = [
     "UtteranceBuffer",
     "VADConfig",
     "VADEvent",
+    "VoicePipeline",
     "WERResult",
     "corpus_wer",
     "detect_segments",

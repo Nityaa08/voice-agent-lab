@@ -35,6 +35,7 @@ class SpeechChunk:
     index: int  # which sentence of the reply, from 0
     text: str  # that sentence as written, before normalisation
     samples: list[int]
+    end: bool = False  # marks the end of a sentence's audio and carries none
 
 
 def speak(
@@ -42,12 +43,16 @@ def speak(
     tts: TTSProvider,
     sample_rate: int,
     normalize: Callable[[str], str] | None = normalize_for_speech,
+    mark_ends: bool = False,
 ) -> Iterator[SpeechChunk]:
     """Synthesise sentences one after another, yielding audio as it arrives.
 
     The next sentence is not requested until this one's audio has been taken.
     Closing this iterator stops the synthesis in progress and closes
     ``sentences``, which in turn stops the model that is writing them.
+
+    With ``mark_ends`` each sentence's audio is followed by an empty chunk with
+    ``end`` set, so a player can tell that a sentence was played in full.
     """
     try:
         for index, sentence in enumerate(sentences):
@@ -58,6 +63,8 @@ def speak(
                     yield SpeechChunk(index, sentence, samples)
             finally:
                 _close(audio)
+            if mark_ends:
+                yield SpeechChunk(index, sentence, [], end=True)
     finally:
         _close(sentences)
 
