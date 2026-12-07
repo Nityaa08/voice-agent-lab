@@ -13,6 +13,9 @@ When the caller interrupts, the reply task is cancelled, audio not yet heard is
 dropped, and the conversation history keeps only the sentences that were played
 in full.
 
+Every turn is timed from the moment the caller stops to the first audio of the
+reply; see :mod:`voice_agent_lab.latency`.
+
 Known limits:
 
 * A sentence cut off part way is left out of the history, although the caller
@@ -29,15 +32,27 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import AsyncIterable, Callable, Iterator, Literal, Protocol, Sequence
+from typing import (
+    AsyncIterable,
+    Callable,
+    Iterable,
+    Iterator,
+    Literal,
+    Protocol,
+    Sequence,
+    TypeVar,
+)
 
 from .bridge import ThreadedStream
 from .chunker import speakable_chunks
+from .latency import LatencyTracer, TurnTrace
 from .llm import LLMError, LLMProvider, Message
 from .stt import STTProvider, STTStream, Transcript, UtteranceBuffer
 from .tts import SpeechChunk, TTSError, TTSProvider, speak
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
 from .vad import StreamingVAD, VADConfig
+
+T = TypeVar("T")
 
 
 class AudioOutput(Protocol):
@@ -103,11 +118,16 @@ class PipelineEvent:
     detail: str = ""
 
 
+# events after which nothing more happens to a turn
+_OUTCOMES = {"response_finished", "cancelled", "interrupted", "response_failed", "no_words"}
+
+
 class VoicePipeline:
     """Create one per call and run it once.
 
     ``history`` holds the conversation as the caller experienced it, without
-    the system prompt.
+    the system prompt. ``latency`` holds the timings of each turn; pass one
+    ``tracer`` to several pipelines to report on all their calls together.
     """
 
     def __init__(
@@ -118,9 +138,13 @@ class VoicePipeline:
         output: AudioOutput,
         config: PipelineConfig | None = None,
         on_event: Callable[[PipelineEvent], None] | None = None,
+        tracer: LatencyTracer | None = None,
     ) -> None:
         self.config = config or PipelineConfig()
         self.history: list[Message] = []
+        self.latency = tracer or LatencyTracer()
+        self._trace: TurnTrace | None = None
+        self._heard_at: tuple[float, float, float] | None = None
         self._stt = stt
         self._llm = llm
         self._tts = tts
@@ -169,7 +193,10 @@ class VoicePipeline:
         self._add_words(stream.send_audio(frame))
         event = self._vad.process(frame)
         if event and event.kind == "speech_end":
+            endpointed = self.latency.clock()
             self._add_words(await self._finalize(stream))
+            stopped = endpointed - event.delay_ms / 1000
+            self._heard_at = (stopped, endpointed, self.latency.clock())
         for action in self._turns.on_frame(event, self._vad.speech_ms):
             await self._apply(action)
 
@@ -197,19 +224,22 @@ class VoicePipeline:
 
     async def _start_reply(self, turn_id: int) -> None:
         await self._stop_reply()  # the previous one has finished; collect it
+        trace = self._trace = self.latency.start_turn(turn_id)
+        for name, at in zip(("speech_stopped", "endpointed", "transcribed"), self._heard_at):
+            trace.mark(name, at)
         text = self._words.text
         if not text:
             self._release(turn_id)
             self._emit("no_words", turn_id)
             return
         self._emit("response_started", turn_id)
-        self._reply = asyncio.create_task(self._respond(turn_id, text))
+        self._reply = asyncio.create_task(self._respond(turn_id, text, trace))
 
-    async def _respond(self, turn_id: int, text: str) -> None:
+    async def _respond(self, turn_id: int, text: str, trace: TurnTrace) -> None:
         system = self.config.system_prompt
         messages = [Message("system", system)] if system else []
         messages += [*self.history, Message("user", text)]
-        audio = ThreadedStream(self._synthesise(messages), self.config.queue_chunks)
+        audio = ThreadedStream(self._synthesise(messages, trace), self.config.queue_chunks)
         heard: list[str] = []
         speaking = False
         try:
@@ -223,6 +253,7 @@ class VoicePipeline:
                     speaking = True
                     self._words.clear()  # these words are now being answered
                     self.history.append(Message("user", text))
+                    trace.mark("playing")  # before the listener, which may be slow
                     self._emit("speaking", turn_id)
                 await self._output.play(chunk.samples)
         except (LLMError, TTSError) as error:
@@ -235,10 +266,12 @@ class VoicePipeline:
                 self.history.append(Message("assistant", " ".join(heard)))
         self._release(turn_id)
 
-    def _synthesise(self, messages: list[Message]) -> Iterator[SpeechChunk]:
+    def _synthesise(self, messages: list[Message], trace: TurnTrace) -> Iterator[SpeechChunk]:
         """The blocking half of a reply; it runs in the worker thread."""
-        sentences = speakable_chunks(self._llm.stream(messages))
-        yield from speak(sentences, self._tts, self.config.output_sample_rate, mark_ends=True)
+        deltas = _marking(self._llm.stream(messages), trace, "first_token")
+        sentences = _marking(speakable_chunks(deltas), trace, "first_sentence")
+        audio = speak(sentences, self._tts, self.config.output_sample_rate, mark_ends=True)
+        yield from _marking(audio, trace, "first_audio", lambda chunk: bool(chunk.samples))
 
     def _release(self, turn_id: int) -> None:
         """Hand the floor back to the caller, whether or not anything was said."""
@@ -260,5 +293,28 @@ class VoicePipeline:
             raise error
 
     def _emit(self, kind: str, turn_id: int, detail: str = "") -> None:
+        if kind in _OUTCOMES and self._trace and self._trace.turn_id == turn_id:
+            self._trace.finish(kind)
         if self._on_event:
             self._on_event(PipelineEvent(kind, turn_id, detail))
+
+
+def _marking(
+    source: Iterable[T],
+    trace: TurnTrace,
+    name: str,
+    counts: Callable[[T], bool] = bool,
+) -> Iterator[T]:
+    """Pass ``source`` through, marking the first item that carries something.
+
+    Closing this closes ``source``, so interruption still reaches the model.
+    """
+    try:
+        for item in source:
+            if counts(item):
+                trace.mark(name)
+            yield item
+    finally:
+        close = getattr(source, "close", None)
+        if close:
+            close()

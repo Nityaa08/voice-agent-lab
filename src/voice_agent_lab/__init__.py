@@ -2,6 +2,7 @@
 
 from .bridge import ThreadedStream
 from .chunker import SentenceChunker, speakable_chunks
+from .latency import LatencyTracer, StageStats, TurnTrace, percentile
 from .llm import FakeLLM, LLMError, LLMProvider, Message
 from .normalize import NormalizerConfig, normalize_for_speech
 from .pipeline import AudioOutput, FakeOutput, PipelineConfig, PipelineEvent, VoicePipeline
@@ -27,6 +28,7 @@ __all__ = [
     "FakeSTT",
     "FakeTTS",
     "FrameChunker",
+    "LatencyTracer",
     "LLMError",
     "LLMProvider",
     "Message",
@@ -35,6 +37,7 @@ __all__ = [
     "PipelineEvent",
     "SentenceChunker",
     "SpeechChunk",
+    "StageStats",
     "STTError",
     "STTProvider",
     "STTStream",
@@ -48,6 +51,7 @@ __all__ = [
     "TurnManager",
     "Transcript",
     "TurnState",
+    "TurnTrace",
     "UtteranceBuffer",
     "VADConfig",
     "VADEvent",
@@ -60,6 +64,7 @@ __all__ = [
     "normalize_for_speech",
     "normalize_words",
     "pcm16k_to_phone",
+    "percentile",
     "phone_to_pcm16k",
     "resample",
     "rms_dbfs",

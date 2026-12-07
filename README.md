@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer and the async pipeline that joins them are done. The pipeline has been run with the fake providers only. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them and per-stage latency tracing are done. The pipeline has been run with the fake providers only, so there are no real-world latency figures yet. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -235,8 +235,49 @@ async def main():
 asyncio.run(main())
 ```
 
+`voice_agent_lab.latency` times every turn, from the caller stopping to the first audio of the reply.
+
+| Stage | Ends when |
+|---|---|
+| `endpoint` | the VAD decides the caller has finished |
+| `stt` | the final transcript is back |
+| `llm_first_token` | the model sends its first text |
+| `llm_first_sentence` | the first sentence is complete |
+| `tts_first_audio` | the first audio is synthesised |
+| `playout` | that audio is handed to the output |
+
+- The stages of a turn add up to its total.
+- `report()` gives p50, p95 and maximum per stage, over turns that played audio, and counts how every turn ended, so failed turns are not hidden by good timings.
+- Percentiles are nearest-rank, so each figure is a latency that was actually measured. Below 20 turns the p95 is the maximum.
+
+```python
+from voice_agent_lab import LatencyTracer
+
+tracer = LatencyTracer()                       # share it to report across calls
+pipeline = VoicePipeline(stt, llm, tts, output, tracer=tracer)
+await pipeline.run(frames)
+print(tracer.report())
+```
+
+Example report from three turns with fake providers given artificial delays (300 ms before the model's first word, 150 ms per synthesis request). It shows the format, not the speed of any service:
+
+```
+stage                 turns   p50_ms   p95_ms   max_ms
+endpoint                  3      300      300      300
+stt                       3        0        1        1
+llm_first_token           3      321      321      321
+llm_first_sentence        3       41       41       41
+tts_first_audio           3      151      151      151
+playout                   3        0        0        0
+total                     3      813      813      813
+turns: 3 (response_finished 3)
+```
+
 ## Design notes
 
+- **Marks inside the pipeline, not wrappers around providers.** A timestamp belongs to a turn, and only the pipeline knows which turn a piece of text or audio is for. A cancelled reply's thread can only write to its own turn's trace.
+- **Known limit:** timing stops when audio is handed to the output. Phone network and playback delays are not included.
+- **Known limit:** the endpoint stage assumes caller audio is processed as it arrives; a backlog of frames makes it read low.
 - **Threads around the providers.** The provider interfaces stay plain iterators, so adapters stay simple and testable. The cost is a thread per reply, and a blocked read cannot be interrupted.
 - **Playback paces generation.** A bounded queue stops the model and synthesiser running far ahead, which limits what is wasted when the caller interrupts.
 - **History records what was heard.** A sentence counts once all its audio has played; one cut off part way is left out.
@@ -280,6 +321,7 @@ asyncio.run(main())
 | Own resampler | No dependencies, readable | SciPy or a C resampler is faster and filters better | Load tests show it matters |
 | Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server but there is no server yet | The server is built, or latency traces show the wait on `finalize` |
 | Blocking provider iterators bridged to asyncio by a thread | One interface for every adapter, standard library only | Async clients can be cancelled mid-read, but need async libraries and a second interface | Blocked reads or thread count matter under load |
+| Latency percentiles computed in process | A few lines, no dependency, testable with a hand-set clock | Metrics libraries and tracing backends (Prometheus, OpenTelemetry) add storage and dashboards | There is a running server to observe |
 | `asyncio` queue and tasks written here | The cancellation rules are visible and tested | Frameworks such as Pipecat and LiveKit Agents provide this | Shipping a product rather than studying one |
 | Deepgram over its WebSocket protocol | Small surface, connection can be faked, SDK not required | The vendor SDK tracks protocol changes for you | The protocol handling grows or breaks |
 | Local VAD ends the turn, not the provider's `speech_final` | Same behaviour with any provider and with the fake | Provider endpointing saves a detector but differs between vendors | Evals show the provider's is better |
@@ -305,7 +347,8 @@ asyncio.run(main())
 - [x] Deepgram text-to-speech adapter
 - [ ] Deepgram text-to-speech adapter verified against the live service
 - [x] Async pipeline with cancellation on interruption
-- [ ] Per-stage latency tracing (p50 / p95)
+- [x] Per-stage latency tracing (p50 / p95)
+- [ ] Latency figures measured against live services
 - [ ] Simulated-caller eval harness (word error rate, task completion)
 - [ ] FastAPI WebSocket server and telephony webhook
 - [ ] Docker, CI and a deployed demo

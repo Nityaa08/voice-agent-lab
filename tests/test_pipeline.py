@@ -284,6 +284,7 @@ def test_caller_resuming_before_any_audio_cancels_and_asks_once_with_all_the_wor
     ]
     assert ("cancelled", 1) in kinds(events)
     assert ("speaking", 1) not in kinds(events)
+    assert [turn.outcome for turn in pipeline.latency.turns] == ["cancelled", "response_finished"]
 
 
 def test_no_model_request_when_nothing_was_transcribed():
@@ -493,3 +494,22 @@ def test_a_reply_that_fails_part_way_keeps_the_sentences_already_heard():
     pipeline, events = run(main())
     assert pipeline.history == [Message("user", "status"), Message("assistant", "All good.")]
     assert events[-1].kind == "response_failed"
+
+
+def test_an_interrupted_turn_keeps_its_outcome_and_its_timing():
+    async def main():
+        output = StepOutput()
+        pipeline, llm, events = build(["Hello there."], ["hi", "stop"], output)
+        caller = Caller()
+        call = asyncio.create_task(pipeline.run(caller.frames()))
+        await caller.say()
+        await until(lambda: output.started)
+        await caller.speak(500)
+        outcome = pipeline.latency.turns[0].outcome
+        total = pipeline.latency.turns[0].total_ms
+        call.cancel()
+        return outcome, total
+
+    outcome, total = run(main())
+    assert outcome == "interrupted"
+    assert total is not None  # audio did start, so the wait for it still counts

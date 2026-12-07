@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voice-agent-lab"
 version = "0.1.0"
-description = "Building blocks for a real-time voice agent: streaming VAD, endpointing, turn-taking, speech-to-text, streaming model replies and text-to-speech."
+description = "Building blocks for a real-time voice agent: streaming VAD, endpointing, turn-taking, speech-to-text, streaming model replies, text-to-speech and latency tracing."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
