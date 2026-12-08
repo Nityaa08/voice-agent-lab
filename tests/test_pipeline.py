@@ -513,3 +513,17 @@ def test_an_interrupted_turn_keeps_its_outcome_and_its_timing():
     outcome, total = run(main())
     assert outcome == "interrupted"
     assert total is not None  # audio did start, so the wait for it still counts
+
+
+def test_response_started_carries_the_words_being_answered():
+    async def main():
+        pipeline, llm, events = build(["Hello."], ["hi there"], FakeOutput())
+        caller = Caller()
+        call = asyncio.create_task(pipeline.run(caller.frames()))
+        await caller.say()
+        caller.hang_up()
+        await call
+        return events
+
+    events = run(main())
+    assert [e.detail for e in events if e.kind == "response_started"] == ["hi there"]

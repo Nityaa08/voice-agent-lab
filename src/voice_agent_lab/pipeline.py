@@ -115,7 +115,7 @@ class PipelineEvent:
         "no_words",  # speech detected but nothing transcribed
     ]
     turn_id: int
-    detail: str = ""
+    detail: str = ""  # response_started: the words; response_failed: the error
 
 
 # events after which nothing more happens to a turn
@@ -232,7 +232,7 @@ class VoicePipeline:
             self._release(turn_id)
             self._emit("no_words", turn_id)
             return
-        self._emit("response_started", turn_id)
+        self._emit("response_started", turn_id, text)
         self._reply = asyncio.create_task(self._respond(turn_id, text, trace))
 
     async def _respond(self, turn_id: int, text: str, trace: TurnTrace) -> None:

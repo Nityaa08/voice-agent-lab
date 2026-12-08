@@ -2,10 +2,12 @@
 
 from .bridge import ThreadedStream
 from .chunker import SentenceChunker, speakable_chunks
+from .evals import EvalReport, ScenarioResult, find_regressions, grade, run_eval
 from .latency import LatencyTracer, StageStats, TurnTrace, percentile
 from .llm import FakeLLM, LLMError, LLMProvider, Message
 from .normalize import NormalizerConfig, normalize_for_speech
 from .pipeline import AudioOutput, FakeOutput, PipelineConfig, PipelineEvent, VoicePipeline
+from .simulate import Agent, CallerTurn, CallRecord, Scenario, TurnRecord, simulate_call
 from .stt import FakeSTT, STTError, STTProvider, STTStream, Transcript, UtteranceBuffer
 from .telephony import (
     FrameChunker,
@@ -22,6 +24,17 @@ from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
 from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 
 __all__ = [
+    "Agent",
+    "CallerTurn",
+    "CallRecord",
+    "EvalReport",
+    "Scenario",
+    "ScenarioResult",
+    "TurnRecord",
+    "find_regressions",
+    "grade",
+    "run_eval",
+    "simulate_call",
     "AudioOutput",
     "FakeOutput",
     "FakeLLM",

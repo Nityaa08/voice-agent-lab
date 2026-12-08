@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them and per-stage latency tracing are done. The pipeline has been run with the fake providers only, so there are no real-world latency figures yet. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing and a simulated-caller eval harness are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -273,7 +273,50 @@ total                     3      813      813      813
 turns: 3 (response_finished 3)
 ```
 
+`voice_agent_lab.simulate` is a scripted caller that holds a call with the real pipeline, and `voice_agent_lab.evals` scores those calls.
+
+- A scenario lists what the caller says, when they cut in, how each line should end (answered, interrupted, ignored) and which phrases the reply must or must not contain.
+- A report gives task completion, word error rate between what was said and what was transcribed, and each failure by turn.
+- `find_regressions` compares a run with a saved baseline: newly failing scenarios, higher word error rate, scenarios that disappeared.
+- A provider crash or a hang fails that scenario and the run carries on.
+- `speed` runs calls faster than real time. Latency is reported only at `speed=1`.
+- The caller's audio is a tone by default, which exercises timing and turn-taking. Measuring a real speech-to-text needs a `voice` that produces real speech.
+
+```python
+import asyncio
+
+from voice_agent_lab import (
+    Agent, CallerTurn, FakeLLM, FakeSTT, FakeTTS, Scenario, find_regressions, run_eval,
+)
+
+SCENARIOS = [
+    Scenario("order status", (CallerTurn("where is my order", expect=("shipped",)),)),
+]
+
+def make_agent(scenario):                  # fresh providers for every call
+    return Agent(FakeSTT(["where is my ordeal"]), FakeLLM(["It shipped today."]), FakeTTS())
+
+report = asyncio.run(run_eval(SCENARIOS, make_agent, speed=10))
+print(report.table())
+baseline = report.to_dict()                # save as JSON, compare after a change
+print(find_regressions(baseline, report.to_dict()))
+```
+
+```
+scenario      result      wer
+order status  pass      25.0%
+task completion: 1/1 (100%)
+word error rate: 25.0% (1 errors in 4 words)
+[]
+```
+
 ## Design notes
+
+- **Evaluate through the real pipeline.** The harness replaces only the caller and the providers, so a change to endpointing or barge-in settings shows up as a pass or a failure.
+- **Task completion and word error rate stay separate.** One says whether the call did its job, the other where it may have gone wrong.
+- **Phrase checks, not a model as judge.** They are deterministic and free, but match words rather than meaning.
+- **Known limit:** the caller always waits for a reply to start before the next line, so pausing mid-sentence and carrying on is not simulated. There is no noise, echo or packet loss.
+- **Known limit:** each scenario runs once. A real model varies between runs, so one pass is weak evidence.
 
 - **Marks inside the pipeline, not wrappers around providers.** A timestamp belongs to a turn, and only the pipeline knows which turn a piece of text or audio is for. A cancelled reply's thread can only write to its own turn's trace.
 - **Known limit:** timing stops when audio is handed to the output. Phone network and playback delays are not included.
@@ -331,6 +374,8 @@ turns: 3 (response_finished 3)
 | Rule-based text normalisation here | Same words for every provider, testable, no dependency | The provider's own normaliser needs no code but differs between vendors; a grammar-based normaliser covers more languages and cases but is a heavy dependency | Evals show mispronunciations the rules miss |
 | Deepgram's HTTP API for synthesis | One request per sentence, works with the standard library | Its WebSocket API reuses one connection across sentences but needs a WebSocket client and flush handling | Latency traces show connection setup matters |
 | TTS yields PCM samples | Same audio type as the rest of the code | Asking the provider for 8 kHz mu-law skips a conversion on phone calls | The telephony endpoint is built |
+| Scripted caller with fixed lines | Repeatable, offline, and every failure can be traced to a turn | A model playing the caller finds paths nobody scripted, but costs money and differs on every run | The scripted set passes against live providers |
+| Phrase checks for task completion | Deterministic and no dependency | A model as judge reads meaning but needs its own evaluation; checking the actions taken is stronger | Tool calling exists, so actions can be checked |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -349,7 +394,8 @@ turns: 3 (response_finished 3)
 - [x] Async pipeline with cancellation on interruption
 - [x] Per-stage latency tracing (p50 / p95)
 - [ ] Latency figures measured against live services
-- [ ] Simulated-caller eval harness (word error rate, task completion)
+- [x] Simulated-caller eval harness (word error rate, task completion, regression check)
+- [ ] Eval scenarios with real speech, noise and mid-sentence pauses
 - [ ] FastAPI WebSocket server and telephony webhook
 - [ ] Docker, CI and a deployed demo
 
