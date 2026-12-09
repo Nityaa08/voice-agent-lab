@@ -7,6 +7,8 @@ from .latency import LatencyTracer, StageStats, TurnTrace, percentile
 from .llm import FakeLLM, LLMError, LLMProvider, Message
 from .normalize import NormalizerConfig, normalize_for_speech
 from .pipeline import AudioOutput, FakeOutput, PipelineConfig, PipelineEvent, VoicePipeline
+from .playback import AcknowledgedOutput, PlaybackError
+from .server import ServerConfig, create_app, require_token
 from .simulate import Agent, CallerTurn, CallRecord, Scenario, TurnRecord, simulate_call
 from .stt import FakeSTT, STTError, STTProvider, STTStream, Transcript, UtteranceBuffer
 from .telephony import (
@@ -24,7 +26,12 @@ from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
 from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 
 __all__ = [
+    "AcknowledgedOutput",
     "Agent",
+    "PlaybackError",
+    "ServerConfig",
+    "create_app",
+    "require_token",
     "CallerTurn",
     "CallRecord",
     "EvalReport",

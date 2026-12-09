@@ -59,7 +59,13 @@ class AudioOutput(Protocol):
     """Where the agent's audio goes, for example a phone connection."""
 
     async def play(self, samples: Sequence[int]) -> None:
-        """Play one chunk and return once the caller has heard it."""
+        """Take one chunk, returning when ready for the next.
+
+        An output may return while a little audio is still waiting to be played.
+        """
+
+    async def drain(self) -> None:
+        """Return once the caller has heard everything given to :meth:`play`."""
 
     def clear(self) -> None:
         """Drop any audio that has not been heard yet."""
@@ -83,6 +89,9 @@ class FakeOutput:
     async def play(self, samples: Sequence[int]) -> None:
         await asyncio.sleep(len(samples) / self.sample_rate * self.speed)
         self.played.append(samples)
+
+    async def drain(self) -> None:
+        """Nothing to wait for: :meth:`play` returns after the audio."""
 
     def clear(self) -> None:
         self.cleared += 1
@@ -245,7 +254,8 @@ class VoicePipeline:
         try:
             async for chunk in audio:
                 if chunk.end:
-                    heard.append(chunk.text)  # all its audio has been played
+                    await self._output.drain()
+                    heard.append(chunk.text)  # all its audio has been heard
                     continue
                 if not speaking:
                     if not self._turns.agent_started_speaking(turn_id):

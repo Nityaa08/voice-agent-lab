@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing and a simulated-caller eval harness are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness and a WebSocket audio server are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and has not yet carried a call over a real socket. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -206,7 +206,8 @@ for samples in tts.synthesize("Your order has shipped.", sample_rate=8_000):
 - The model and synthesiser run in a worker thread (`voice_agent_lab.bridge.ThreadedStream`) and stay at most `queue_chunks` ahead of playback.
 - Interruption cancels the reply, clears audio not yet heard and closes the model and synthesis streams.
 - `history` keeps only the sentences the caller heard in full.
-- Audio goes to any object with `async play(samples)` and `clear()`; `FakeOutput` records it.
+- Audio goes to any object with `async play(samples)`, `async drain()` and `clear()`; `FakeOutput` records it.
+- A sentence enters the history only after `drain` reports that it has been heard.
 
 ```python
 import asyncio
@@ -310,7 +311,50 @@ word error rate: 25.0% (1 errors in 4 words)
 []
 ```
 
+`voice_agent_lab.server` takes calls over a WebSocket. `create_app` returns a plain ASGI application, one pipeline per connection.
+
+- Audio is 16-bit little-endian mono PCM in binary messages of any size; control messages are JSON text.
+- Each chunk of agent audio is followed by a numbered mark that the client returns once it has played that far. `voice_agent_lab.playback` uses this to stay at most `lead_ms` (default 200) ahead of the caller, and to know when a sentence was really heard.
+- On interruption the client is told to `clear` whatever it has not played.
+- `authorize` is a required argument. Oversized, malformed and silent connections are closed, and error details are never sent to the client.
+
+```python
+# serve.py
+import os
+
+from voice_agent_lab import Agent, FakeLLM, FakeSTT, FakeTTS, create_app, require_token
+
+def make_agent():                       # fresh providers for every call
+    return Agent(FakeSTT(["where is my order"]), FakeLLM(["It shipped today."]), FakeTTS())
+
+app = create_app(make_agent, authorize=require_token(os.environ["VOICE_AGENT_TOKEN"]))
+```
+
+```
+pip install -e ".[server]"
+VOICE_AGENT_TOKEN=... uvicorn serve:app
+```
+
+| From | Message | Meaning |
+|---|---|---|
+| server | `{"type": "ready", "encoding": "pcm_s16le", "input_sample_rate": 16000, "output_sample_rate": 16000}` | sent first |
+| client | binary | caller audio |
+| server | binary | agent audio |
+| server | `{"type": "mark", "id": 1}` | follows each chunk |
+| client | `{"type": "mark", "id": 1}` | playback reached it |
+| server | `{"type": "clear"}` | drop unplayed audio |
+| server | `{"type": "event", "kind": "speaking", "turn_id": 1}` | pipeline progress |
+| client | `{"type": "stop"}` | no more audio; finish the reply and close |
+
 ## Design notes
+
+- **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
+- **Playback is confirmed by the client.** Sending audio says nothing about what was heard. Marks cost one message per chunk and a client that returns them honestly.
+- **The lead is a trade.** More audio waiting at the client hides more network jitter. The pipeline also waits for each sentence to be heard before sending the next, so there is a pause of at least one network round trip between sentences.
+- **The reader never waits for the pipeline.** Marks must keep arriving while it is busy, so caller audio goes into a bounded queue that drops the oldest frames, and counts them, if it overflows.
+- **Known limit:** the message size limit is checked after the ASGI server has received the message; set the server's own limit too.
+- **Known limit:** no cap on concurrent calls or call length, and no jitter buffer, because a WebSocket delivers in order. An unreliable transport such as WebRTC or RTP needs one.
+- **Known limit:** `require_token` reads a header that the browser WebSocket API cannot set; a browser client needs its own `authorize`.
 
 - **Evaluate through the real pipeline.** The harness replaces only the caller and the providers, so a change to endpointing or barge-in settings shows up as a pass or a failure.
 - **Task completion and word error rate stay separate.** One says whether the call did its job, the other where it may have gone wrong.
@@ -326,7 +370,7 @@ word error rate: 25.0% (1 errors in 4 words)
 - **History records what was heard.** A sentence counts once all its audio has played; one cut off part way is left out.
 - **Known limit:** caller audio waits while speech-to-text finalises (up to 1 s with the Deepgram adapter).
 - **Known limit:** a failed reply is reported as an event and the caller hears nothing.
-- **Known limit:** `play` returning is taken to mean the audio was heard. A real transport has to confirm that, and may need audio sent ahead to avoid gaps.
+- **Known limit:** whether audio was heard is whatever the output's `drain` reports. The WebSocket output relies on the client's marks.
 
 - **Normalise in the pipeline, not in the provider.** The words are the same whichever synthesiser is used, and the rules can be tested. Some services normalise text themselves, which makes this a second pass over text that no longer needs it.
 - **One request per sentence.** It matches what the chunker produces and makes interruption cheap, at the cost of a request per sentence and no intonation carried across sentences.
@@ -362,9 +406,11 @@ word error rate: 25.0% (1 errors in 4 words)
 | Interruption judged by sound duration | Works before any transcript exists, in any language | Word-based rules can let "stop" through but depend on STT speed and a word list | The pipeline delivers partials during playback |
 | Own mu-law codec | Short and testable; `audioop` was removed in Python 3.13 | A third-party package would be the first runtime dependency | A-law or higher throughput is needed |
 | Own resampler | No dependencies, readable | SciPy or a C resampler is faster and filters better | Load tests show it matters |
-| Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server but there is no server yet | The server is built, or latency traces show the wait on `finalize` |
+| Synchronous push/poll STT interface | Deterministic tests, no event loop needed | An async interface fits a live server better but means rewriting the adapters | Latency traces show the wait on `finalize`, or load tests show the threads matter |
 | Blocking provider iterators bridged to asyncio by a thread | One interface for every adapter, standard library only | Async clients can be cancelled mid-read, but need async libraries and a second interface | Blocked reads or thread count matter under load |
-| Latency percentiles computed in process | A few lines, no dependency, testable with a hand-set clock | Metrics libraries and tracing backends (Prometheus, OpenTelemetry) add storage and dashboards | There is a running server to observe |
+| Latency percentiles computed in process | A few lines, no dependency, testable with a hand-set clock | Metrics libraries and tracing backends (Prometheus, OpenTelemetry) add storage and dashboards | The server runs under real traffic |
+| Plain ASGI WebSocket app | No framework dependency, and testable without a socket | FastAPI adds routing, validation and docs that this protocol does not use yet | HTTP endpoints are added, such as a telephony webhook |
+| WebSocket for the audio transport | Simple, works through ordinary web infrastructure, what phone media streams commonly use | WebRTC handles loss and jitter better for browsers and mobile, but needs signalling and a media server or library | Callers connect from browsers over poor networks |
 | `asyncio` queue and tasks written here | The cancellation rules are visible and tested | Frameworks such as Pipecat and LiveKit Agents provide this | Shipping a product rather than studying one |
 | Deepgram over its WebSocket protocol | Small surface, connection can be faked, SDK not required | The vendor SDK tracks protocol changes for you | The protocol handling grows or breaks |
 | Local VAD ends the turn, not the provider's `speech_final` | Same behaviour with any provider and with the fake | Provider endpointing saves a detector but differs between vendors | Evals show the provider's is better |
@@ -396,7 +442,9 @@ word error rate: 25.0% (1 errors in 4 words)
 - [ ] Latency figures measured against live services
 - [x] Simulated-caller eval harness (word error rate, task completion, regression check)
 - [ ] Eval scenarios with real speech, noise and mid-sentence pauses
-- [ ] FastAPI WebSocket server and telephony webhook
+- [x] WebSocket audio server (ASGI) with client-acknowledged playback
+- [ ] Server verified under uvicorn with a real socket client
+- [ ] Telephony webhook and media stream
 - [ ] Docker, CI and a deployed demo
 
 ## Development

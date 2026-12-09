@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voice-agent-lab"
 version = "0.1.0"
-description = "Building blocks for a real-time voice agent: streaming VAD, endpointing, turn-taking, speech-to-text, streaming model replies, text-to-speech, latency tracing and call evals."
+description = "Building blocks for a real-time voice agent: streaming VAD, endpointing, turn-taking, speech-to-text, streaming model replies, text-to-speech, latency tracing, call evals and a WebSocket audio server."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
@@ -13,6 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 deepgram = ["websockets>=14"]
+server = ["uvicorn>=0.30", "websockets>=14"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

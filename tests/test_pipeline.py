@@ -65,6 +65,9 @@ class StepOutput:
         await self._permits.acquire()
         self.played.append(samples)
 
+    async def drain(self):
+        pass  # each chunk is heard by the time play() returns
+
     def clear(self):
         self.cleared += 1
 
@@ -527,3 +530,63 @@ def test_response_started_carries_the_words_being_answered():
 
     events = run(main())
     assert [e.detail for e in events if e.kind == "response_started"] == ["hi there"]
+
+
+class DrainOutput(StepOutput):
+    """Playback where handing audio over and it being heard are separate."""
+
+    def __init__(self):
+        super().__init__()
+        self.draining = 0
+        self._heard = asyncio.Event()
+
+    async def play(self, samples):
+        self.played.append(samples)  # accepted at once, as into a buffer
+
+    async def drain(self):
+        self.draining += 1
+        await self._heard.wait()
+
+    def hear_it(self):
+        self._heard.set()
+
+
+def test_a_sentence_still_in_the_buffer_is_not_recorded_as_heard():
+    async def main():
+        output = DrainOutput()
+        pipeline, _, events = build(["Hello there."], ["hi", "stop that"], output)
+        caller = Caller()
+        call = asyncio.create_task(pipeline.run(caller.frames()))
+        await caller.say()
+        await until(lambda: output.draining)
+        before = (pipeline.state, list(pipeline.history), kinds(events))
+        await caller.speak(500)  # cuts in while the audio is still playing
+        history = list(pipeline.history)
+        call.cancel()
+        return before, history, output.cleared, kinds(events)
+
+    (state, early, early_kinds), history, cleared, seen = run(main())
+    assert state == TurnState.SPEAKING
+    assert early == [Message("user", "hi")]
+    assert ("response_finished", 1) not in early_kinds
+    assert history == [Message("user", "hi")]
+    assert cleared == 1
+    assert ("interrupted", 1) in seen
+
+
+def test_the_reply_finishes_once_the_audio_has_been_heard():
+    async def main():
+        output = DrainOutput()
+        pipeline, _, events = build(["Hello there."], ["hi"], output)
+        caller = Caller()
+        call = asyncio.create_task(pipeline.run(caller.frames()))
+        await caller.say()
+        await until(lambda: output.draining)
+        output.hear_it()
+        caller.hang_up()
+        await call
+        return pipeline.history, kinds(events)
+
+    history, seen = run(main())
+    assert history == [Message("user", "hi"), Message("assistant", "Hello there.")]
+    assert ("response_finished", 1) in seen
