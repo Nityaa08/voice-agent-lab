@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness and a WebSocket audio server are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and has not yet carried a call over a real socket. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness and a WebSocket audio server are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -335,6 +335,31 @@ pip install -e ".[server]"
 VOICE_AGENT_TOKEN=... uvicorn serve:app
 ```
 
+`voice_agent_lab.wsio` is a small RFC 6455 server and client on asyncio, standard library only. `serve(app)` runs the WebSocket scope of any ASGI app, and `connect(url, headers=...)` is a client. It lets the server be run and tested over a real socket without installing a WebSocket package.
+
+```python
+import asyncio
+
+from voice_agent_lab import Agent, FakeLLM, FakeSTT, FakeTTS, create_app
+from voice_agent_lab.wsio import connect, serve
+
+app = create_app(
+    lambda: Agent(FakeSTT(["where is my order"]), FakeLLM(["It shipped today."]), FakeTTS()),
+    authorize=lambda scope: True,
+)
+
+async def main():
+    server = await serve(app, "127.0.0.1", 8765)
+    client = await connect("ws://127.0.0.1:8765/")
+    print(await client.recv())          # the "ready" message
+    await client.close()
+    server.close()
+
+asyncio.run(main())
+```
+
+It supports the handshake, text and binary messages, fragmentation, ping/pong and close, and enforces a message size limit and a handshake timeout. It does not support compression, subprotocol negotiation or TLS. For production use an established server (uvicorn with `websockets`).
+
 | From | Message | Meaning |
 |---|---|---|
 | server | `{"type": "ready", "encoding": "pcm_s16le", "input_sample_rate": 16000, "output_sample_rate": 16000}` | sent first |
@@ -410,6 +435,7 @@ VOICE_AGENT_TOKEN=... uvicorn serve:app
 | Blocking provider iterators bridged to asyncio by a thread | One interface for every adapter, standard library only | Async clients can be cancelled mid-read, but need async libraries and a second interface | Blocked reads or thread count matter under load |
 | Latency percentiles computed in process | A few lines, no dependency, testable with a hand-set clock | Metrics libraries and tracing backends (Prometheus, OpenTelemetry) add storage and dashboards | The server runs under real traffic |
 | Plain ASGI WebSocket app | No framework dependency, and testable without a socket | FastAPI adds routing, validation and docs that this protocol does not use yet | HTTP endpoints are added, such as a telephony webhook |
+| Own small WebSocket layer for socket tests | Runs the real app over real TCP with no installable package, and the protocol is short | `websockets` or uvicorn's own handling is better tested and complete (compression, TLS, many edge cases) | The packages can be installed in CI and development; keep this only as a test aid |
 | WebSocket for the audio transport | Simple, works through ordinary web infrastructure, what phone media streams commonly use | WebRTC handles loss and jitter better for browsers and mobile, but needs signalling and a media server or library | Callers connect from browsers over poor networks |
 | `asyncio` queue and tasks written here | The cancellation rules are visible and tested | Frameworks such as Pipecat and LiveKit Agents provide this | Shipping a product rather than studying one |
 | Deepgram over its WebSocket protocol | Small surface, connection can be faked, SDK not required | The vendor SDK tracks protocol changes for you | The protocol handling grows or breaks |
@@ -443,7 +469,8 @@ VOICE_AGENT_TOKEN=... uvicorn serve:app
 - [x] Simulated-caller eval harness (word error rate, task completion, regression check)
 - [ ] Eval scenarios with real speech, noise and mid-sentence pauses
 - [x] WebSocket audio server (ASGI) with client-acknowledged playback
-- [ ] Server verified under uvicorn with a real socket client
+- [x] Server verified over real localhost sockets (standard-library WebSocket layer)
+- [ ] Server verified under uvicorn with a third-party WebSocket package
 - [ ] Telephony webhook and media stream
 - [ ] Docker, CI and a deployed demo
 
