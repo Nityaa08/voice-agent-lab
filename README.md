@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness and a WebSocket audio server are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, and a signed telephony webhook with a Twilio-style media-stream bridge are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -371,6 +371,31 @@ It supports the handshake, text and binary messages, fragmentation, ping/pong an
 | server | `{"type": "event", "kind": "speaking", "turn_id": 1}` | pipeline progress |
 | client | `{"type": "stop"}` | no more audio; finish the reply and close |
 
+### Telephony webhook and media stream
+
+`voice_agent_lab.webhook` answers the HTTP request a carrier makes when a call arrives, and `voice_agent_lab.mediastream` serves the audio stream the carrier then opens. Both are plain ASGI apps and follow Twilio's documented formats; they have only been tested in memory, not against Twilio.
+
+- The webhook verifies `X-Twilio-Signature` (HMAC-SHA1 over the public URL plus the sorted form fields, base64, compared in constant time) before doing anything else. The signed URL is the configured `public_url`, not the `Host` header, so proxies and tunnels do not break it. Bodies over 16 KiB are refused.
+- It replies with TwiML that connects the call to `stream_url` (must be `wss://`) and passes a short-lived token tied to the call id.
+- The stream app does nothing until the first `start` message carries a valid, unexpired token for that call; then it translates base64 8 kHz mu-law events to and from the PCM protocol above, including playback marks and `clear` on interruption.
+
+```python
+import os
+
+from voice_agent_lab import create_stream_app, create_webhook_app
+
+stream = create_stream_app(make_agent, token_secret=os.environ["STREAM_TOKEN_SECRET"])
+app = create_webhook_app(
+    auth_token=os.environ["TWILIO_AUTH_TOKEN"],
+    public_url="https://agent.example.com/voice",
+    stream_url="wss://agent.example.com/stream",
+    token_secret=os.environ["STREAM_TOKEN_SECRET"],
+    stream_app=stream,
+)
+```
+
+Not covered: replay of a captured webhook, DTMF digits, and running behind uvicorn.
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -435,6 +460,8 @@ It supports the handshake, text and binary messages, fragmentation, ping/pong an
 | Blocking provider iterators bridged to asyncio by a thread | One interface for every adapter, standard library only | Async clients can be cancelled mid-read, but need async libraries and a second interface | Blocked reads or thread count matter under load |
 | Latency percentiles computed in process | A few lines, no dependency, testable with a hand-set clock | Metrics libraries and tracing backends (Prometheus, OpenTelemetry) add storage and dashboards | The server runs under real traffic |
 | Plain ASGI WebSocket app | No framework dependency, and testable without a socket | FastAPI adds routing, validation and docs that this protocol does not use yet | HTTP endpoints are added, such as a telephony webhook |
+| Own signature check for the webhook | About twenty lines, and every input to the signature is visible and tested | The vendor SDK validator tracks changes to the scheme, and the vendor recommends it | The scheme changes, or JSON webhooks are needed (they add a body hash) |
+| Stream token in the TwiML instead of trusting the WebSocket URL | A stream URL cannot hold a secret, and the token ties a stream to one signed call within 60 s | Verifying a signature on the WebSocket handshake needs documentation I could not confirm | Twilio's handshake signature is confirmed and tested |
 | Own small WebSocket layer for socket tests | Runs the real app over real TCP with no installable package, and the protocol is short | `websockets` or uvicorn's own handling is better tested and complete (compression, TLS, many edge cases) | The packages can be installed in CI and development; keep this only as a test aid |
 | WebSocket for the audio transport | Simple, works through ordinary web infrastructure, what phone media streams commonly use | WebRTC handles loss and jitter better for browsers and mobile, but needs signalling and a media server or library | Callers connect from browsers over poor networks |
 | `asyncio` queue and tasks written here | The cancellation rules are visible and tested | Frameworks such as Pipecat and LiveKit Agents provide this | Shipping a product rather than studying one |
@@ -471,7 +498,8 @@ It supports the handshake, text and binary messages, fragmentation, ping/pong an
 - [x] WebSocket audio server (ASGI) with client-acknowledged playback
 - [x] Server verified over real localhost sockets (standard-library WebSocket layer)
 - [ ] Server verified under uvicorn with a third-party WebSocket package
-- [ ] Telephony webhook and media stream
+- [x] Telephony webhook with signature verification, and a media-stream bridge (tested with in-memory clients only)
+- [ ] Webhook and media stream verified against Twilio with a real phone call
 - [ ] Docker, CI and a deployed demo
 
 ## Development
