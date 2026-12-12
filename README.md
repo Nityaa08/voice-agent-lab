@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, and a signed telephony webhook with a Twilio-style media-stream bridge are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, and tool calling with time limits and filler phrases are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling is tested with a scripted model only; the Chat Completions adapter does not send or read tool calls yet. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -396,6 +396,35 @@ app = create_webhook_app(
 
 Not covered: replay of a captured webhook, DTMF digits, and running behind uvicorn.
 
+### Tool calling
+
+`voice_agent_lab.tools` lets the model call Python functions during a call without leaving the caller in silence.
+
+- A `ToolSpec` gives a tool its name, description, JSON-schema parameters, a time limit (`timeout_s`, default 5 s) and a `filler` phrase.
+- `ToolRegistry` checks the arguments (`type`, `enum`, `required`, unknown names) and runs the function in a worker thread. An unknown tool, bad arguments, an exception or a timeout never raises into the call; each comes back as a short result the model can read. Exception details are not passed on.
+- `ToolUsingLLM` wraps a tool-capable model and is itself an `LLMProvider`, so `VoicePipeline` needs no changes. It runs the requested tools together, gives the model their results and asks again, up to `max_rounds` times.
+- If a tool is still running after `filler_after_s` (default 0.7 s), the filler phrase is yielded and spoken while the tool finishes. No filler is added when the model has already spoken that round.
+- `Message` gained a `tool` role, `tool_call_id` and `tool_calls`. `FakeToolLLM` scripts a model for tests.
+
+```python
+from voice_agent_lab import FakeToolLLM, Message, ToolCall, ToolRegistry, ToolSpec, ToolUsingLLM
+
+registry = ToolRegistry()
+registry.register(
+    ToolSpec(
+        "order_status", "Look up an order.",
+        {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+        timeout_s=3.0, filler="One moment.",
+    ),
+    lambda order_id: f"{order_id} shipped today",
+)
+model = FakeToolLLM([[ToolCall("c1", "order_status", {"order_id": "A1"})], ["Your order shipped today."]])
+llm = ToolUsingLLM(model, registry, filler_after_s=0.7)
+print("".join(llm.stream([Message("user", "where is A1?")])))   # Your order shipped today.
+```
+
+Passing `llm` to `VoicePipeline` in place of `FakeLLM` is all that is needed. With a tool that takes 400 ms, the first audio of the reply started about 50 ms after the call's last caller frame with the filler, and about 400 ms later without it (fake providers, one machine; the figures show the effect, not any service's speed).
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -445,6 +474,13 @@ Not covered: replay of a captured webhook, DTMF digits, and running behind uvico
 - **Known limit:** barge-in is decided by duration alone. A quick "stop" is ignored, and a speakerphone echo of the agent's voice would trigger it without echo cancellation upstream.
 - **Pure standard library.** The codec and resampler favour clarity over speed (plain Python loops). They are fast enough for one call's real-time audio and are meant to be swapped for NumPy or a C resampler where throughput matters.
 - **Known limit:** an energy threshold cannot tell speech from loud noise, music or breathing. It is the right baseline to measure against. A model-based detector is a planned drop-in behind the same event interface.
+- **Tools behind the model interface.** `ToolUsingLLM` turns "text and tool calls" into plain text, so the pipeline, chunker and interruption rules are unchanged. The cost is that the pipeline cannot see tool activity: it appears in `ToolUsingLLM.results`, not in pipeline events.
+- **Failures become results, not exceptions.** A failed tool is something the agent can say aloud ("I couldn't look that up"), so it goes back to the model. Raising would end the call.
+- **Filler only after a delay, and only if the model was silent.** A fast tool needs none, and a second "one moment" after "let me check" sounds broken.
+- **Known limit:** a tool that times out or is interrupted keeps running. Anything with side effects must be safe to repeat.
+- **Known limit:** the filler is one fixed phrase per tool. Nothing varies it, translates it or checks it against the caller's language.
+- **Known limit:** a model that keeps asking for tools is stopped after `max_rounds` rounds with an `LLMError`, and the caller hears nothing more.
+
 
 ## Decisions and alternatives
 
@@ -475,6 +511,8 @@ Not covered: replay of a captured webhook, DTMF digits, and running behind uvico
 | TTS yields PCM samples | Same audio type as the rest of the code | Asking the provider for 8 kHz mu-law skips a conversion on phone calls | The telephony endpoint is built |
 | Scripted caller with fixed lines | Repeatable, offline, and every failure can be traced to a turn | A model playing the caller finds paths nobody scripted, but costs money and differs on every run | The scripted set passes against live providers |
 | Phrase checks for task completion | Deterministic and no dependency | A model as judge reads meaning but needs its own evaluation; checking the actions taken is stronger | Tool calling exists, so actions can be checked |
+| Tools run in threads with a time limit | Plain functions stay easy to write and test, and a hung tool cannot hang the call | Async tools can be cancelled properly but force every tool to be async; a process pool can kill a stuck tool but costs start-up time | Tools with side effects need real cancellation |
+| Filler spoken from the text stream | Reuses the sentence chunker, TTS and interruption handling unchanged | A pre-recorded audio clip starts faster and costs no synthesis, but needs a second playback path | Evals show the filler is late |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -500,6 +538,8 @@ Not covered: replay of a captured webhook, DTMF digits, and running behind uvico
 - [ ] Server verified under uvicorn with a third-party WebSocket package
 - [x] Telephony webhook with signature verification, and a media-stream bridge (tested with in-memory clients only)
 - [ ] Webhook and media stream verified against Twilio with a real phone call
+- [x] Tool calling with argument checks, time limits and filler phrases (scripted model only)
+- [ ] Tool calls in the Chat Completions adapter, verified against a live model server
 - [ ] Docker, CI and a deployed demo
 
 ## Development

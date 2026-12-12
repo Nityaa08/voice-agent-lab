@@ -5,7 +5,7 @@ from .chunker import SentenceChunker, speakable_chunks
 from .evals import EvalReport, ScenarioResult, find_regressions, grade, run_eval
 from .latency import LatencyTracer, StageStats, TurnTrace, percentile
 from .mediastream import create_stream_app
-from .llm import FakeLLM, LLMError, LLMProvider, Message
+from .llm import FakeLLM, LLMError, LLMProvider, Message, ToolCall
 from .normalize import NormalizerConfig, normalize_for_speech
 from .pipeline import AudioOutput, FakeOutput, PipelineConfig, PipelineEvent, VoicePipeline
 from .playback import AcknowledgedOutput, PlaybackError
@@ -20,6 +20,16 @@ from .telephony import (
     pcm16k_to_phone,
     phone_to_pcm16k,
     resample,
+)
+from .tools import (
+    FakeToolLLM,
+    ToolLLMProvider,
+    ToolRegistry,
+    ToolResult,
+    ToolRun,
+    ToolSpec,
+    ToolUsingLLM,
+    check_arguments,
 )
 from .tts import FakeTTS, SpeechChunk, TTSError, TTSProvider, speak
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
@@ -52,6 +62,7 @@ __all__ = [
     "FakeOutput",
     "FakeLLM",
     "FakeSTT",
+    "FakeToolLLM",
     "FakeTTS",
     "FrameChunker",
     "LatencyTracer",
@@ -71,6 +82,13 @@ __all__ = [
     "StreamingVAD",
     "ThreadedStream",
     "TTSError",
+    "ToolCall",
+    "ToolLLMProvider",
+    "ToolRegistry",
+    "ToolResult",
+    "ToolRun",
+    "ToolSpec",
+    "ToolUsingLLM",
     "TTSProvider",
     "TurnAction",
     "TurnConfig",
@@ -83,6 +101,7 @@ __all__ = [
     "VADEvent",
     "VoicePipeline",
     "WERResult",
+    "check_arguments",
     "corpus_wer",
     "detect_segments",
     "mulaw_decode",

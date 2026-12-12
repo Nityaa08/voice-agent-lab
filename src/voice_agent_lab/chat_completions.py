@@ -85,6 +85,8 @@ class ChatCompletionsLLM:
 
     def stream(self, messages: Sequence[Message]) -> Iterator[str]:
         """Yield text deltas. The request is made when iteration starts."""
+        if any(m.role == "tool" or m.tool_calls for m in messages):
+            raise LLMError("this adapter does not support tool calls yet")
         payload: dict = {
             "model": self.config.model,
             "stream": True,
