@@ -25,11 +25,16 @@ class LLMError(Exception):
 
 @dataclass(frozen=True)
 class ToolCall:
-    """A request from the model to run a tool: ``arguments`` is already parsed JSON."""
+    """A request from the model to run a tool: ``arguments`` is already parsed JSON.
+
+    Models do not always write valid JSON. When the text could not be read as an
+    object, ``arguments`` is empty and ``unparsed_arguments`` holds what was sent.
+    """
 
     id: str
     name: str
     arguments: dict[str, Any]
+    unparsed_arguments: str = ""
 
 
 @dataclass(frozen=True)

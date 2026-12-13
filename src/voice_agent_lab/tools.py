@@ -27,12 +27,16 @@ Known limits:
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Protocol, Sequence, Union, runtime_checkable
 
 from .llm import LLMError, Message, ToolCall
+
+# The names the Chat Completions protocol accepts for a function.
+_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 _TYPES: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -53,8 +57,8 @@ class ToolSpec:
     filler: str = "One moment."
 
     def __post_init__(self) -> None:
-        if not self.name or not self.name.replace("_", "").isalnum():
-            raise ValueError("a tool name is letters, digits and underscores")
+        if not _NAME.fullmatch(self.name):
+            raise ValueError("a tool name is 1 to 64 ASCII letters, digits, underscores or hyphens")
         if self.timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
         if self.parameters.get("type") != "object":
@@ -114,6 +118,8 @@ class ToolRun:
         self._outcome: ToolResult | None = None
         if spec is None or func is None:
             self._finish(False, "that tool does not exist", "unknown_tool")
+        elif call.unparsed_arguments:
+            self._finish(False, "the arguments were not a JSON object", "bad_arguments")
         elif (problem := check_arguments(spec, call.arguments)) is not None:
             self._finish(False, problem, "bad_arguments")
         else:
@@ -220,13 +226,17 @@ class ToolUsingLLM:
             if round_number == self.max_rounds:
                 raise LLMError("the model kept asking for tools")
             runs = [self._registry.start(call) for call in calls]
-            if not any(piece.strip() for piece in text):
+            said = "".join(text)
+            if said.strip():
+                if not said[-1].isspace():
+                    yield "\n"  # ends the phrase, so it is spoken now and not after the tools
+            else:
                 filler = self._filler_if_slow(runs)
                 if filler:
                     yield filler
             results = [run.result() for run in runs]
             self.results.extend(results)
-            conversation.append(Message("assistant", "".join(text), tool_calls=tuple(calls)))
+            conversation.append(Message("assistant", said, tool_calls=tuple(calls)))
             conversation += [Message("tool", r.content, tool_call_id=r.call_id) for r in results]
 
     def _filler_if_slow(self, runs: list[ToolRun]) -> str:

@@ -8,7 +8,7 @@ from voice_agent_lab import (
     FakeSTT, FakeTTS, FakeToolLLM, LLMError, Message, ToolCall, ToolRegistry, ToolSpec,
     ToolUsingLLM, check_arguments,
 )
-from voice_agent_lab.chat_completions import ChatCompletionsConfig, ChatCompletionsLLM
+from voice_agent_lab.chunker import speakable_chunks
 from voice_agent_lab.pipeline import FakeOutput, PipelineConfig, VoicePipeline
 
 ORDER = ToolSpec(
@@ -164,6 +164,39 @@ def test_no_filler_when_the_model_already_spoke():
     assert list(llm.stream([Message("user", "x")])) == ["Let me check. ", "It shipped."]
 
 
+def test_words_said_before_a_tool_are_released_while_it_runs():
+    release = threading.Event()
+    reg = registry(lambda order_id: release.wait(2) or "ok")
+    model = FakeToolLLM([["Let me check.", call(order_id="A1")], ["It shipped."]])
+    sentences = speakable_chunks(ToolUsingLLM(model, reg, filler_after_s=0.01).stream([Message("user", "x")]))
+    started = time.monotonic()
+    assert next(sentences) == "Let me check."
+    assert time.monotonic() - started < 1  # not held back until the tool returns
+    release.set()
+    assert list(sentences) == ["It shipped."]
+    assert model.requests[1][-2].content == "Let me check."  # the model's own words, unchanged
+
+
+def test_unreadable_arguments_are_reported_to_the_model_and_nothing_runs():
+    ran = []
+    broken = ToolCall("c1", "order_status", {}, unparsed_arguments='{"order_id": ')
+    result = registry(lambda **kwargs: ran.append(kwargs)).run(broken)
+    assert (result.ok, result.error) == (False, "bad_arguments")
+    assert result.content == "the arguments were not a JSON object"
+    assert ran == []
+
+
+@pytest.mark.parametrize("name", ["café", "a" * 65, "look.up"])
+def test_a_tool_name_must_be_one_the_protocol_accepts(name):
+    with pytest.raises(ValueError):
+        ToolSpec(name, "", {"type": "object"})
+
+
+@pytest.mark.parametrize("name", ["order_status", "order-status", "a" * 64])
+def test_tool_names_the_protocol_accepts(name):
+    assert ToolSpec(name, "", {"type": "object"}).name == name
+
+
 def test_the_filler_is_the_tools_own_phrase_and_a_blank_one_is_silent():
     release = threading.Event()
     for filler, expected in (("Checking now.", "Checking now. "), ("", None)):
@@ -231,12 +264,6 @@ def test_messages_check_their_tool_fields():
         Message("user", "x", tool_call_id="c1")
     with pytest.raises(ValueError):
         Message("user", "x", tool_calls=(call(order_id="A1"),))
-
-
-def test_the_chat_completions_adapter_refuses_tool_messages_until_it_supports_them():
-    llm = ChatCompletionsLLM(ChatCompletionsConfig(model="m", base_url="http://localhost:1/v1"))
-    with pytest.raises(LLMError):
-        llm.stream([Message("tool", "x", tool_call_id="c1")])
 
 
 # --- through the whole pipeline ---------------------------------------------------
