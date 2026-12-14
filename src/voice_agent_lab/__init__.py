@@ -7,7 +7,14 @@ from .latency import LatencyTracer, StageStats, TurnTrace, percentile
 from .mediastream import create_stream_app
 from .llm import FakeLLM, LLMError, LLMProvider, Message, ToolCall
 from .normalize import NormalizerConfig, normalize_for_speech
-from .pipeline import AudioOutput, FakeOutput, PipelineConfig, PipelineEvent, VoicePipeline
+from .pipeline import (
+    AudioOutput,
+    FakeOutput,
+    FinishedTurn,
+    PipelineConfig,
+    PipelineEvent,
+    VoicePipeline,
+)
 from .playback import AcknowledgedOutput, PlaybackError
 from .server import ServerConfig, create_app, require_token
 from .simulate import Agent, CallerTurn, CallRecord, Scenario, TurnRecord, simulate_call
@@ -60,6 +67,7 @@ __all__ = [
     "simulate_call",
     "AudioOutput",
     "FakeOutput",
+    "FinishedTurn",
     "FakeLLM",
     "FakeSTT",
     "FakeToolLLM",

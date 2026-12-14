@@ -16,6 +16,9 @@ in full.
 Every turn is timed from the moment the caller stops to the first audio of the
 reply; see :mod:`voice_agent_lab.latency`.
 
+``on_turn`` is told once how each turn ended, with what was said and how long it
+took. A turn still open when the call ends is reported as ``abandoned``.
+
 Known limits:
 
 * A sentence cut off part way is left out of the history, although the caller
@@ -31,6 +34,7 @@ Known limits:
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from typing import (
     AsyncIterable,
@@ -51,6 +55,8 @@ from .stt import STTProvider, STTStream, Transcript, UtteranceBuffer
 from .tts import SpeechChunk, TTSError, TTSProvider, speak
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
 from .vad import StreamingVAD, VADConfig
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -127,6 +133,23 @@ class PipelineEvent:
     detail: str = ""  # response_started: the words; response_failed: the error
 
 
+@dataclass(frozen=True)
+class FinishedTurn:
+    """One turn, after nothing more can happen to it.
+
+    ``agent_text`` holds only the sentences the caller heard in full. After a
+    cancelled turn the next one repeats ``user_text``, because the caller was
+    still going.
+    """
+
+    turn_id: int
+    outcome: str  # a PipelineEvent kind that ends a turn, or "abandoned"
+    user_text: str
+    agent_text: str
+    stages_ms: dict[str, float]
+    total_ms: float | None  # None if no audio was played
+
+
 # events after which nothing more happens to a turn
 _OUTCOMES = {"response_finished", "cancelled", "interrupted", "response_failed", "no_words"}
 
@@ -148,11 +171,16 @@ class VoicePipeline:
         config: PipelineConfig | None = None,
         on_event: Callable[[PipelineEvent], None] | None = None,
         tracer: LatencyTracer | None = None,
+        on_turn: Callable[[FinishedTurn], None] | None = None,
     ) -> None:
         self.config = config or PipelineConfig()
         self.history: list[Message] = []
         self.latency = tracer or LatencyTracer()
         self._trace: TurnTrace | None = None
+        self._on_turn = on_turn
+        self._turn_text = ""
+        self._turn_heard: list[str] = []
+        self._turn_reported = True  # there is no turn yet
         self._heard_at: tuple[float, float, float] | None = None
         self._stt = stt
         self._llm = llm
@@ -194,6 +222,7 @@ class VoicePipeline:
                     self._output.clear()  # hung up: nothing more should be heard
                 await self._stop_reply()
             finally:
+                self._report_turn("abandoned")  # does nothing if the turn ended
                 if self._stt_call:  # do not close while another thread uses the stream
                     await asyncio.wait([self._stt_call])
                 await asyncio.to_thread(stream.close)
@@ -236,7 +265,9 @@ class VoicePipeline:
         trace = self._trace = self.latency.start_turn(turn_id)
         for name, at in zip(("speech_stopped", "endpointed", "transcribed"), self._heard_at):
             trace.mark(name, at)
-        text = self._words.text
+        text = self._turn_text = self._words.text
+        self._turn_heard = []
+        self._turn_reported = False
         if not text:
             self._release(turn_id)
             self._emit("no_words", turn_id)
@@ -249,7 +280,7 @@ class VoicePipeline:
         messages = [Message("system", system)] if system else []
         messages += [*self.history, Message("user", text)]
         audio = ThreadedStream(self._synthesise(messages, trace), self.config.queue_chunks)
-        heard: list[str] = []
+        heard = self._turn_heard
         speaking = False
         try:
             async for chunk in audio:
@@ -305,8 +336,30 @@ class VoicePipeline:
     def _emit(self, kind: str, turn_id: int, detail: str = "") -> None:
         if kind in _OUTCOMES and self._trace and self._trace.turn_id == turn_id:
             self._trace.finish(kind)
+            self._report_turn(kind)
         if self._on_event:
             self._on_event(PipelineEvent(kind, turn_id, detail))
+
+    def _report_turn(self, outcome: str) -> None:
+        if self._turn_reported:
+            return
+        self._turn_reported = True
+        if not self._on_turn:
+            return
+        trace = self._trace
+        turn = FinishedTurn(
+            trace.turn_id,
+            outcome,
+            self._turn_text,
+            " ".join(self._turn_heard),
+            trace.stages_ms(),
+            trace.total_ms,
+        )
+        try:
+            self._on_turn(turn)
+        except Exception as error:  # record keeping must not cost the call
+            # the type only: an error message can quote what the caller said
+            logger.error("on_turn failed: %s", type(error).__name__)
 
 
 def _marking(

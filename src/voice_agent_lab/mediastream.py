@@ -39,10 +39,11 @@ import binascii
 import json
 import logging
 import time
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from .latency import LatencyTracer
 from .server import (
+    EXTERNAL_ID,
     NORMAL,
     POLICY_VIOLATION,
     SERVER_ERROR,
@@ -63,6 +64,9 @@ from .telephony import (
 )
 from .webhook import check_stream_token
 
+if TYPE_CHECKING:
+    from .calllog import LogWriter
+
 logger = logging.getLogger(__name__)
 
 PHONE_RATE = 8_000
@@ -77,13 +81,14 @@ def create_stream_app(
     config: ServerConfig | None = None,
     tracer: LatencyTracer | None = None,
     clock: Callable[[], float] = time.time,
+    log: LogWriter | None = None,
 ) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     """Build the WebSocket app for Twilio media streams."""
     if not token_secret:
         raise ValueError("token_secret must not be empty")
     config = config or ServerConfig()
     # the stream token is checked here, so the inner app needs no check of its own
-    inner = create_app(agent_factory, authorize=lambda scope: True, config=config, tracer=tracer)
+    inner = create_app(agent_factory, authorize=lambda scope: True, config=config, tracer=tracer, log=log)
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "websocket":
@@ -114,6 +119,7 @@ class _Bridge:
         self._send = send
         self._inner = inner
         self._stream_sid = ""
+        self._call_sid = ""
         self._inbox: asyncio.Queue = asyncio.Queue()  # what the inner app receives
         self._inbox.put_nowait({"type": "websocket.connect"})
         self._up = StreamingResampler(PHONE_RATE, config.pipeline.vad.sample_rate)
@@ -124,7 +130,11 @@ class _Bridge:
         if code is not None:
             return code
         call = asyncio.create_task(
-            self._inner({"type": "websocket", "path": "/", "headers": []}, self._inbox.get, self._from_inner)
+            self._inner(
+                {"type": "websocket", "path": "/", "headers": [], EXTERNAL_ID: self._call_sid},
+                self._inbox.get,
+                self._from_inner,
+            )
         )
         reader = asyncio.create_task(self._read())
         try:
@@ -188,6 +198,7 @@ class _Bridge:
                 logger.warning("media stream refused: bad or expired token")
                 return POLICY_VIOLATION
             self._stream_sid = stream_sid
+            self._call_sid = call_sid
             return None
 
     async def _read(self) -> int | None:

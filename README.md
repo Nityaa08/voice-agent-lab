@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, and tool calling with time limits and filler phrases are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, and a PostgreSQL call log are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -438,6 +438,48 @@ print("".join(llm.stream([Message("user", "where is A1?")])))   # Your order shi
 
 Passing `llm` to `VoicePipeline` in place of `FakeLLM` is all that is needed. With a tool that takes 400 ms, the first audio of the reply started about 50 ms after the call's last caller frame with the filler, and about 400 ms later without it (fake providers, one machine; the figures show the effect, not any service's speed).
 
+### Call log
+
+`voice_agent_lab.calllog` records each call: what the caller said, what the agent said (only the sentences heard in full), how each turn ended and how long each stage took.
+
+```python
+from voice_agent_lab.calllog import CallLog, LogWriter
+
+log = CallLog.postgres()      # reads DATABASE_URL; SQLite: CallLog.sqlite("calls.db")
+log.migrate()
+writer = LogWriter(log)
+app = create_app(factory, authorize=require_token(token), log=writer)
+# ... serve calls ...
+writer.close()                # write what is still queued
+```
+
+`create_stream_app` takes the same `log`, and stores the provider's call id. A hand-built `VoicePipeline` reports each turn through `on_turn`.
+
+```
+$ pip install -e ".[postgres]"
+$ export DATABASE_URL=postgresql://user:password@host/dbname
+$ python -m voice_agent_lab.calllog migrate
+$ python -m voice_agent_lab.calllog recent
+$ python -m voice_agent_lab.calllog show <call_id>
+$ python -m voice_agent_lab.calllog latency --hours 24
+$ python -m voice_agent_lab.calllog purge --older-than-days 30
+```
+
+Add `--sqlite calls.db` before the command to use a file instead.
+
+| Table | One row per | Holds |
+|---|---|---|
+| `calls` | connection | own id, provider id, start, end, how it ended |
+| `turns` | caller turn | transcript, reply heard, outcome, six stage timings and the total |
+
+- **The database is never on the audio path.** A background thread writes from a bounded queue. A slow or dead database costs records, counted in `dropped` and `failed`, never a pause on the call.
+- **One schema for two databases.** SQLite needs no server, so the tests run anywhere; a CI job runs the same tests on PostgreSQL. The cost is staying inside the SQL both accept.
+- **Numbered SQL migrations**, each in one transaction, with a PostgreSQL advisory lock so that instances starting together take turns.
+- **Count turns per call, not with a join.** Listing the latest 20 of 100,000 calls (600,000 turns) on PostgreSQL 16 took about 210 ms as a `LEFT JOIN ... GROUP BY`, which reads every turn, and under 1 ms with a per-call subquery.
+- **Personal data.** Runs of four or more digits are masked before storage; calls can be deleted singly or by age. Numbers spoken as words, names and addresses are **not** masked, so treat the database as holding personal data.
+- **Known limit:** records still queued when the process dies are lost, and failed writes are not retried.
+- **Known limit:** tool calls are not recorded, and migrations only go forward.
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -555,6 +597,9 @@ Passing `llm` to `VoicePipeline` in place of `FakeLLM` is all that is needed. Wi
 - [x] Tool calling with argument checks, time limits and filler phrases
 - [x] Tool calls in the Chat Completions adapter (streamed arguments)
 - [ ] Tool calling verified against a live model server
+- [x] PostgreSQL call log: transcripts, stage timings, migrations
+- [ ] Call log run against a managed database under real traffic
+- [ ] Load test with simulated concurrent calls
 - [ ] Docker, CI and a deployed demo
 
 ## Development

@@ -34,8 +34,8 @@ def start_event(call_sid="CA1", token=None, **extra):
 class Phone:
     """A stand-in for Twilio: sends events, answers marks like Twilio does."""
 
-    def __init__(self, factory=make_agent, acknowledge=True):
-        app = create_stream_app(factory, token_secret="secret", clock=lambda: NOW)
+    def __init__(self, factory=make_agent, acknowledge=True, **options):
+        app = create_stream_app(factory, token_secret="secret", clock=lambda: NOW, **options)
         self.sent = []
         self._acknowledge = acknowledge
         self._inbox = asyncio.Queue()

@@ -26,6 +26,11 @@ After ``stop`` the reply in progress is finished and the server closes. A
 disconnect hangs up at once. Close codes: 1000 normal, 1008 refused, malformed
 or idle, 1009 message too large, 1011 the server failed.
 
+Give ``create_app`` a :class:`~voice_agent_lab.calllog.LogWriter` to record each
+call. A call ends as ``completed``, ``disconnected``, ``protocol_error`` (also a
+silent client), ``setup_failed``, ``error`` or ``server_stopped``. Refused
+connections are not recorded.
+
 Known limits:
 
 * No cap on concurrent calls or on the length of a call.
@@ -40,13 +45,16 @@ import hmac
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from .latency import LatencyTracer
-from .pipeline import PipelineConfig, PipelineEvent, VoicePipeline
-from .playback import AcknowledgedOutput, Outgoing
+from .pipeline import FinishedTurn, PipelineConfig, PipelineEvent, VoicePipeline
+from .playback import AcknowledgedOutput, Outgoing, PlaybackError
 from .simulate import Agent
 from .telephony import FrameChunker, bytes_to_pcm16
+
+if TYPE_CHECKING:
+    from .calllog import LogWriter
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +63,7 @@ Receive = Callable[[], Awaitable[dict]]
 Send = Callable[[dict], Awaitable[None]]
 
 NORMAL, POLICY_VIOLATION, TOO_BIG, SERVER_ERROR = 1000, 1008, 1009, 1011
+EXTERNAL_ID = "voice_agent_lab.external_id"  # scope key: the provider's id for the call
 
 
 @dataclass(frozen=True)
@@ -94,6 +103,7 @@ def create_app(
     authorize: Callable[[Scope], bool],
     config: ServerConfig | None = None,
     tracer: LatencyTracer | None = None,
+    log: LogWriter | None = None,
 ) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     """Build the app. ``agent_factory`` supplies fresh providers for each call.
 
@@ -109,7 +119,13 @@ def create_app(
                 await send({"type": "websocket.close", "code": POLICY_VIOLATION})
                 return
             await send({"type": "websocket.accept"})
-            await _Call(config, receive, send).serve(agent_factory, tracer)
+            recorder = log.call(scope.get(EXTERNAL_ID)) if log else None
+            call = _Call(config, receive, send)
+            try:
+                await call.serve(agent_factory, tracer, recorder.on_turn if recorder else None)
+            finally:  # after the pipeline has stopped, so the last turn is in
+                if recorder:
+                    recorder.close(call.end_reason)
         elif scope["type"] == "lifespan":
             while (await receive())["type"] == "lifespan.startup":
                 await send({"type": "lifespan.startup.complete"})
@@ -147,9 +163,13 @@ class _Call:
         )
         self._stopped = False  # the client has said there is no more audio
         self._dropped = 0
+        self.end_reason = "server_stopped"  # unless the call gets to say otherwise
 
     async def serve(
-        self, agent_factory: Callable[[], Agent], tracer: LatencyTracer | None
+        self,
+        agent_factory: Callable[[], Agent],
+        tracer: LatencyTracer | None,
+        on_turn: Callable[[FinishedTurn], None] | None = None,
     ) -> None:
         pipeline_config = self._config.pipeline
         writer = asyncio.create_task(self._write())
@@ -173,9 +193,11 @@ class _Call:
                     pipeline_config,
                     on_event=self._report,
                     tracer=tracer,
+                    on_turn=on_turn,
                 )
             except Exception:
                 logger.exception("could not set up the call")
+                self.end_reason = "setup_failed"
                 await self._close(SERVER_ERROR, writer)
                 return
             reader = asyncio.create_task(self._read())
@@ -184,12 +206,17 @@ class _Call:
             await asyncio.wait([reader, call], return_when=asyncio.FIRST_COMPLETED)
             if call.done():
                 code = SERVER_ERROR if call.exception() else NORMAL
+                self.end_reason = "error" if call.exception() else "completed"
             else:  # the client left or broke the protocol
                 code = reader.result()
+                self.end_reason = "disconnected" if code is None else "protocol_error"
                 call.cancel()
                 await asyncio.wait([call])
-            if not call.cancelled() and call.exception():
-                logger.error("call failed", exc_info=call.exception())
+            if not call.cancelled() and (error := call.exception()):
+                # playback failing because the client left is not a fault
+                if not (code is None and isinstance(error, PlaybackError)):
+                    logger.error("call failed", exc_info=error)
+                    self.end_reason = "error"
             if code is not None:
                 await self._close(code, writer)
         finally:  # also reached when the server cancels us
