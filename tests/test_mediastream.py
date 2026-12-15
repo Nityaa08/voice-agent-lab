@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -238,3 +240,29 @@ def test_a_non_websocket_scope_is_ignored():
 def test_an_empty_secret_is_rejected():
     with pytest.raises(ValueError):
         create_stream_app(make_agent, token_secret="")
+
+
+def test_the_stream_app_passes_the_executor_to_the_call():
+    threads = []
+
+    def factory():
+        inner = FakeSTT(["where is my order"])
+
+        class STT:
+            def open_stream(self, sample_rate):
+                threads.append(threading.current_thread().name)
+                return inner.open_stream(sample_rate)
+
+        return Agent(STT(), FakeLLM(["It shipped today."]), FakeTTS(ms_per_char=10))
+
+    async def main(executor):
+        phone = Phone(factory, executor=executor)
+        phone.begin()
+        while not threads:
+            await asyncio.sleep(0.001)
+        phone.event({"event": "stop", "streamSid": "MZ1"})
+        await phone.task
+
+    with ThreadPoolExecutor(1, thread_name_prefix="speech") as executor:
+        run(main(executor))
+    assert threads[0].startswith("speech")

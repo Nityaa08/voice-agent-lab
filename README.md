@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, and a PostgreSQL call log are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log and a load test with simulated concurrent calls are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -480,6 +480,42 @@ Add `--sqlite calls.db` before the command to use a file instead.
 - **Known limit:** records still queued when the process dies are lost, and failed writes are not retried.
 - **Known limit:** tool calls are not recorded, and migrations only go forward.
 
+### Load test
+
+`voice_agent_lab.loadtest` holds many simulated calls at once against the real pipeline and reports reply delay, event loop lag, failed calls, CPU and threads, raising the number of calls until a limit is crossed. The services are fakes that block a thread for a set time.
+
+```
+$ python -m voice_agent_lab.loadtest --calls 1 10 25 50 75 100
+      calls     failed    stt_p95  total_p50  total_p95    lag_p95        cpu    threads
+          1          0        151        903        904          1         2%          3
+         10          0        151        902        902          1         5%          8
+         25          0        151        902        902          1         9%         18
+         50          0        368        944       1119          1        14%         26
+         75          0        940        951       1692          2        17%         26
+broke at 75 calls: reply delay p95 1692 ms is over 1200 ms
+```
+
+Times are in milliseconds. This run used 150 ms to finalize a transcript, 300 ms to the model's first text, 150 ms to first audio, and call starts spread over 1 second, on a 2-CPU Linux container with Python 3.13.
+
+**What gave way first was asyncio's default thread pool,** not the CPU. Blocking speech-to-text calls queue for it, and it has only CPU count + 4 threads (6 here, at most 32). The `stt` stage grows while everything else holds. `VoicePipeline`, `create_app` and `create_stream_app` take an `executor` to replace it:
+
+```python
+speech = ThreadPoolExecutor(max_workers=64, thread_name_prefix="speech")
+app = create_app(factory, authorize=require_token(token), executor=speech)
+```
+
+| Calls | p95 reply delay, default pool (6) | p95 reply delay, 64 threads |
+|---|---|---|
+| 100 | 2194 ms | 904 ms |
+| 200 | 4455 ms | 908 ms |
+| 400 | not run | 1227 ms |
+
+With 800 calls and 64 threads, p95 was 2590 ms, event loop lag 37 ms and CPU 84% of one core, so a single process is also running short of CPU by then.
+
+- **The limit is turns ending per second, not open calls.** The same 100 calls on the default pool gave a p95 of 2194 ms with starts spread over 1 s and 920 ms spread over 5 s (`--ramp-s 5`). A 1 s ramp makes callers stop talking almost together, which is close to a worst case.
+- **Sizing the pool.** Threads needed is about finalizes per second × seconds each, plus room for bursts.
+- **Known limit:** calls go straight into the pipeline, without sockets or phone audio conversion, so a real server will hold fewer. Simulated callers share its process. Real services also slow down and rate-limit, which fixed delays do not.
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -569,6 +605,8 @@ Add `--sqlite calls.db` before the command to use a file instead.
 | Phrase checks for task completion | Deterministic and no dependency | A model as judge reads meaning but needs its own evaluation; checking the actions taken is stronger | Tool calling exists, so actions can be checked |
 | Tools run in threads with a time limit | Plain functions stay easy to write and test, and a hung tool cannot hang the call | Async tools can be cancelled properly but force every tool to be async; a process pool can kill a stuck tool but costs start-up time | Tools with side effects need real cancellation |
 | Filler spoken from the text stream | Reuses the sentence chunker, TTS and interruption handling unchanged | A pre-recorded audio clip starts faster and costs no synthesis, but needs a second playback path | Evals show the filler is late |
+| A separate, sized thread pool for speech-to-text, passed in by the caller | A small change to the pipeline, and the owner of the server decides size and shutdown | Async speech-to-text adapters need no threads, but every adapter would be rewritten | Thread count or memory limits a server |
+| Load test inside one process | Standard library only, repeatable, and it isolates the pipeline | Separate load generators over real sockets (`locust`, `k6`) measure the server as deployed, but need packages and a running deployment | The service is deployed |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -599,7 +637,9 @@ Add `--sqlite calls.db` before the command to use a file instead.
 - [ ] Tool calling verified against a live model server
 - [x] PostgreSQL call log: transcripts, stage timings, migrations
 - [ ] Call log run against a managed database under real traffic
-- [ ] Load test with simulated concurrent calls
+- [x] Load test with simulated concurrent calls (in process, fake services)
+- [ ] Load test through the server over sockets, with phone audio
+- [ ] A cap on concurrent calls, so that a full server refuses instead of slowing everyone
 - [ ] Docker, CI and a deployed demo
 
 ## Development

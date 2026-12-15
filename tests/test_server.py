@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -369,3 +370,35 @@ def test_plain_http_requests_are_told_to_upgrade():
 def test_invalid_server_settings_are_rejected(options):
     with pytest.raises(ValueError):
         ServerConfig(**options)
+
+
+class NamesFinalizeThread(FakeSTT):
+    def __init__(self):
+        super().__init__(["where is my order"])
+        self.threads = []
+
+    def open_stream(self, sample_rate):
+        stream = super().open_stream(sample_rate)
+        finalize = stream.finalize
+
+        def named():
+            self.threads.append(threading.current_thread().name)
+            return finalize()
+
+        stream.finalize = named
+        return stream
+
+
+def test_the_app_runs_speech_to_text_on_the_given_executor():
+    stt = NamesFinalizeThread()
+
+    async def main(executor):
+        app = create_app(lambda: agent(stt=stt), authorize=anyone, executor=executor)
+        client = Client(app)
+        client.say()
+        client.control({"type": "stop"})
+        await client.task
+
+    with ThreadPoolExecutor(1, thread_name_prefix="speech") as executor:
+        run(main(executor))
+    assert stt.threads and all(name.startswith("speech") for name in stt.threads)

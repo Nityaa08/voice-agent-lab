@@ -26,6 +26,7 @@ Known limits:
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from typing import AsyncIterator, Iterator
 
@@ -116,6 +117,7 @@ async def simulate_call(
     speed: float = 1.0,
     timeout_s: float = 120.0,
     tracer: LatencyTracer | None = None,
+    executor: Executor | None = None,
 ) -> CallRecord:
     """Run ``scenario`` against ``agent`` and record what happened.
 
@@ -134,6 +136,7 @@ async def simulate_call(
         config,
         on_event=caller.on_event,
         tracer=tracer,
+        executor=executor,
     )
     # not wait_for: a provider's own TimeoutError must not look like ours
     run = asyncio.ensure_future(pipeline.run(caller.frames()))

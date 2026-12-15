@@ -31,6 +31,10 @@ call. A call ends as ``completed``, ``disconnected``, ``protocol_error`` (also a
 silent client), ``setup_failed``, ``error`` or ``server_stopped``. Refused
 connections are not recorded.
 
+Pass ``executor`` to :func:`create_app` to size the thread pool that the calls'
+blocking speech-to-text work shares; the default one is small. The caller of
+``create_app`` owns it and shuts it down.
+
 Known limits:
 
 * No cap on concurrent calls or on the length of a call.
@@ -44,6 +48,7 @@ import asyncio
 import hmac
 import json
 import logging
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
@@ -104,6 +109,7 @@ def create_app(
     config: ServerConfig | None = None,
     tracer: LatencyTracer | None = None,
     log: LogWriter | None = None,
+    executor: Executor | None = None,
 ) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     """Build the app. ``agent_factory`` supplies fresh providers for each call.
 
@@ -120,7 +126,7 @@ def create_app(
                 return
             await send({"type": "websocket.accept"})
             recorder = log.call(scope.get(EXTERNAL_ID)) if log else None
-            call = _Call(config, receive, send)
+            call = _Call(config, receive, send, executor)
             try:
                 await call.serve(agent_factory, tracer, recorder.on_turn if recorder else None)
             finally:  # after the pipeline has stopped, so the last turn is in
@@ -147,7 +153,14 @@ class _Call:
     marks and control messages in order.
     """
 
-    def __init__(self, config: ServerConfig, receive: Receive, send: Send) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        receive: Receive,
+        send: Send,
+        executor: Executor | None = None,
+    ) -> None:
+        self._executor = executor
         self._config = config
         self._receive = receive
         self._send = send
@@ -194,6 +207,7 @@ class _Call:
                     on_event=self._report,
                     tracer=tracer,
                     on_turn=on_turn,
+                    executor=self._executor,
                 )
             except Exception:
                 logger.exception("could not set up the call")

@@ -19,6 +19,11 @@ reply; see :mod:`voice_agent_lab.latency`.
 ``on_turn`` is told once how each turn ended, with what was said and how long it
 took. A turn still open when the call ends is reported as ``abandoned``.
 
+Speech-to-text calls block, so they run on a thread pool: ``executor``, or the
+event loop's default. That default is small (the CPU count plus 4, at most 32)
+and shared by every call, which then queue for it under load. Give a server its
+own pool, sized from a load test; see :mod:`voice_agent_lab.loadtest`.
+
 Known limits:
 
 * A sentence cut off part way is left out of the history, although the caller
@@ -34,7 +39,9 @@ Known limits:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from typing import (
     AsyncIterable,
@@ -172,12 +179,14 @@ class VoicePipeline:
         on_event: Callable[[PipelineEvent], None] | None = None,
         tracer: LatencyTracer | None = None,
         on_turn: Callable[[FinishedTurn], None] | None = None,
+        executor: Executor | None = None,
     ) -> None:
         self.config = config or PipelineConfig()
         self.history: list[Message] = []
         self.latency = tracer or LatencyTracer()
         self._trace: TurnTrace | None = None
         self._on_turn = on_turn
+        self._executor = executor
         self._turn_text = ""
         self._turn_heard: list[str] = []
         self._turn_reported = True  # there is no turn yet
@@ -209,7 +218,7 @@ class VoicePipeline:
         if self._used:
             raise RuntimeError("a VoicePipeline serves one call; create a new one")
         self._used = True
-        stream = await asyncio.to_thread(self._stt.open_stream, self.config.vad.sample_rate)
+        stream = await self._blocking(self._stt.open_stream, self.config.vad.sample_rate)
         try:
             async for frame in frames:
                 self._check_reply()
@@ -225,7 +234,7 @@ class VoicePipeline:
                 self._report_turn("abandoned")  # does nothing if the turn ended
                 if self._stt_call:  # do not close while another thread uses the stream
                     await asyncio.wait([self._stt_call])
-                await asyncio.to_thread(stream.close)
+                await self._blocking(stream.close)
 
     async def _hear(self, stream: STTStream, frame: Sequence[int]) -> None:
         self._add_words(stream.send_audio(frame))
@@ -239,9 +248,15 @@ class VoicePipeline:
             await self._apply(action)
 
     async def _finalize(self, stream: STTStream) -> list[Transcript]:
-        self._stt_call = asyncio.ensure_future(asyncio.to_thread(stream.finalize))
+        self._stt_call = self._blocking(stream.finalize)
         # shielded: hanging up cannot stop the thread, so run() waits for it instead
         return await asyncio.shield(self._stt_call)
+
+    def _blocking(self, call: Callable[..., T], *args: object) -> asyncio.Future:
+        """Run a blocking speech-to-text call off the event loop."""
+        context = contextvars.copy_context()  # as asyncio.to_thread does
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(self._executor, context.run, call, *args)
 
     def _add_words(self, transcripts: list[Transcript]) -> None:
         for transcript in transcripts:

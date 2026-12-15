@@ -39,6 +39,7 @@ import binascii
 import json
 import logging
 import time
+from concurrent.futures import Executor
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from .latency import LatencyTracer
@@ -82,13 +83,21 @@ def create_stream_app(
     tracer: LatencyTracer | None = None,
     clock: Callable[[], float] = time.time,
     log: LogWriter | None = None,
+    executor: Executor | None = None,
 ) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     """Build the WebSocket app for Twilio media streams."""
     if not token_secret:
         raise ValueError("token_secret must not be empty")
     config = config or ServerConfig()
     # the stream token is checked here, so the inner app needs no check of its own
-    inner = create_app(agent_factory, authorize=lambda scope: True, config=config, tracer=tracer, log=log)
+    inner = create_app(
+        agent_factory,
+        authorize=lambda scope: True,
+        config=config,
+        tracer=tracer,
+        log=log,
+        executor=executor,
+    )
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "websocket":
