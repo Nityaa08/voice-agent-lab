@@ -37,7 +37,8 @@ blocking speech-to-text work shares; the default one is small. The caller of
 
 Known limits:
 
-* No cap on concurrent calls or on the length of a call.
+* No cap on the length of a call. To cap concurrent calls, wrap the app in
+  :class:`~voice_agent_lab.lifecycle.CallGate`.
 * :func:`require_token` reads an ``Authorization`` header, which the browser
   WebSocket API cannot set. A browser client needs its own ``authorize``.
 """

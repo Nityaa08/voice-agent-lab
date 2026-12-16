@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+import shutil
+import ssl
 import struct
+import subprocess
 
 import pytest
 
@@ -243,3 +246,57 @@ def test_a_whole_call_over_a_real_socket():
 def test_a_wrong_token_is_refused_at_the_handshake():
     error, _ = run(call_over_socket({"Authorization": "Bearer wrong"}))
     assert isinstance(error, WebSocketError) and "403" in str(error)
+
+
+async def status_app(scope, receive, send):
+    assert scope["type"] == "http"
+    body = scope["path"].encode()
+    await send({"type": "http.response.start", "status": 503, "headers": [(b"x-probe", b"yes")]})
+    await send({"type": "http.response.body", "body": body})
+
+
+@pytest.mark.parametrize("method, body", [(b"GET", b"/readyz"), (b"HEAD", b"")])
+def test_plain_http_can_be_passed_to_the_app(method, body):
+    async def go():
+        server = await serve(status_app, plain_http=True)
+        port = server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(method + b" /readyz?x=1 HTTP/1.1\r\nHost: x\r\n\r\n")
+        answer = await reader.read()
+        writer.close()
+        server.close()
+        return answer
+
+    head, _, got = run(go()).partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 503 Service Unavailable\r\n")
+    assert b"x-probe: yes" in head and b"content-length: 7" in head
+    assert got == body
+
+
+def test_wss_connects_over_tls(tmp_path):
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("openssl is needed to make a test certificate")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+         "-keyout", str(key), "-out", str(cert)],
+        check=True, capture_output=True,
+    )
+    server_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server_tls.load_cert_chain(cert, key)
+
+    async def go():
+        server = await serve(echo_app, ssl=server_tls)
+        port = server.sockets[0].getsockname()[1]
+        client = await connect(
+            f"wss://localhost:{port}/", ssl=ssl.create_default_context(cafile=str(cert))
+        )
+        await client.send_text("secure")
+        got = await client.recv()
+        await client.close()
+        server.close()
+        return got
+
+    assert run(go()) == "secure"

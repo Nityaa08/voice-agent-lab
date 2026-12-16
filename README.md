@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log and a load test with simulated concurrent calls are done. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -516,6 +516,50 @@ With 800 calls and 64 threads, p95 was 2590 ms, event loop lag 37 ms and CPU 84%
 - **Sizing the pool.** Threads needed is about finalizes per second × seconds each, plus room for bursts.
 - **Known limit:** calls go straight into the pipeline, without sockets or phone audio conversion, so a real server will hold fewer. Simulated callers share its process. Real services also slow down and rate-limit, which fixed delays do not.
 
+### Run and deploy
+
+`voice_agent_lab.service` runs the WebSocket server as a process, configured by environment variables, with no server package needed.
+
+```bash
+export VOICE_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+docker build --build-arg REVISION="$(git rev-parse --short HEAD)" -t voice-agent-lab .
+docker run --rm -p 8080:8080 -e VOICE_AUTH_TOKEN -e VOICE_PROVIDERS=fake voice-agent-lab
+# in another terminal, with the same VOICE_AUTH_TOKEN
+PYTHONPATH=src python3 -m voice_agent_lab.smoke ws://127.0.0.1:8080/
+```
+
+Without Docker: `VOICE_PROVIDERS=fake PYTHONPATH=src python3 -m voice_agent_lab.service`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOICE_AUTH_TOKEN` | required | Callers send `Authorization: Bearer <token>`; 16 characters or more |
+| `VOICE_PROVIDERS` | `live` | `live` needs the keys below and `--build-arg EXTRAS=deepgram`; `fake` needs neither |
+| `DEEPGRAM_API_KEY`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` | | Live providers; the server refuses to start if one is missing |
+| `PORT` | `8080` | Port to listen on |
+| `VOICE_MAX_CALLS` | `20` | Calls beyond this are refused |
+| `VOICE_DRAIN_TIMEOUT_S` | `25` | How long shutdown waits for calls to finish |
+
+`GET /healthz` reports that the process is alive and which revision is running. `GET /readyz` answers 503 while the server is full or shutting down.
+
+What a container platform has to provide:
+
+- **TLS in front**, with WebSocket upgrades passed through, so that callers use `wss://`.
+- **Secrets as environment variables** from its secret store. They are never built into the image; `.dockerignore` sends only the source.
+- **Health checks** on `/healthz` to restart, and `/readyz` to route traffic.
+- **A stop grace period longer than the drain timeout**, for example `docker stop -t 30`. Docker's default is 10 s, which would cut calls before the drain ends.
+
+Tag each image with its commit and keep the old tags. Rolling back is deploying the previous tag, then confirming it with the smoke test:
+
+```bash
+VOICE_AUTH_TOKEN=... python3 -m voice_agent_lab.smoke wss://<host>/ --no-audio --expect-revision <commit>
+```
+
+`--no-audio` opens and ends a call without speaking, so it costs nothing at the providers.
+
+- **Known limit:** the built-in WebSocket layer is small and has had no hostile traffic. A service open to the public should run the app under an established server, with the same draining behaviour.
+- **Known limit:** the service does not serve the Twilio webhook or media stream, and does not write the call log.
+- **Known limit:** a new version replaces the old one; there is no gradual rollout or automatic rollback.
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -523,7 +567,7 @@ With 800 calls and 64 threads, p95 was 2590 ms, event loop lag 37 ms and CPU 84%
 - **The lead is a trade.** More audio waiting at the client hides more network jitter. The pipeline also waits for each sentence to be heard before sending the next, so there is a pause of at least one network round trip between sentences.
 - **The reader never waits for the pipeline.** Marks must keep arriving while it is busy, so caller audio goes into a bounded queue that drops the oldest frames, and counts them, if it overflows.
 - **Known limit:** the message size limit is checked after the ASGI server has received the message; set the server's own limit too.
-- **Known limit:** no cap on concurrent calls or call length, and no jitter buffer, because a WebSocket delivers in order. An unreliable transport such as WebRTC or RTP needs one.
+- **Known limit:** no cap on call length (the service caps concurrent calls with `CallGate`), and no jitter buffer, because a WebSocket delivers in order. An unreliable transport such as WebRTC or RTP needs one.
 - **Known limit:** `require_token` reads a header that the browser WebSocket API cannot set; a browser client needs its own `authorize`.
 
 - **Evaluate through the real pipeline.** The harness replaces only the caller and the providers, so a change to endpointing or barge-in settings shows up as a pass or a failure.
@@ -607,6 +651,9 @@ With 800 calls and 64 threads, p95 was 2590 ms, event loop lag 37 ms and CPU 84%
 | Filler spoken from the text stream | Reuses the sentence chunker, TTS and interruption handling unchanged | A pre-recorded audio clip starts faster and costs no synthesis, but needs a second playback path | Evals show the filler is late |
 | A separate, sized thread pool for speech-to-text, passed in by the caller | A small change to the pipeline, and the owner of the server decides size and shutdown | Async speech-to-text adapters need no threads, but every adapter would be rewritten | Thread count or memory limits a server |
 | Load test inside one process | Standard library only, repeatable, and it isolates the pipeline | Separate load generators over real sockets (`locust`, `k6`) measure the server as deployed, but need packages and a running deployment | The service is deployed |
+| Deploy the standard-library server | No packages in the image, and health checks and draining are tested over real sockets | uvicorn is hardened, but closes WebSockets as it shuts down unless draining is added around it, and could not be installed where this was written | The service takes public traffic |
+| Drain on SIGTERM, with a deadline | A deploy does not cut people off mid-sentence, and cannot hang forever | Stopping at once is simpler but drops every call on every release | Calls routinely outlast the deadline |
+| Cap calls and refuse the rest | Calls already in progress keep their reply times | Queueing leaves a caller in silence; no cap slows everyone | Capacity is scaled automatically |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -639,8 +686,9 @@ With 800 calls and 64 threads, p95 was 2590 ms, event loop lag 37 ms and CPU 84%
 - [ ] Call log run against a managed database under real traffic
 - [x] Load test with simulated concurrent calls (in process, fake services)
 - [ ] Load test through the server over sockets, with phone audio
-- [ ] A cap on concurrent calls, so that a full server refuses instead of slowing everyone
-- [ ] Docker, CI and a deployed demo
+- [x] A cap on concurrent calls, so that a full server refuses instead of slowing everyone
+- [x] Container image, health checks, graceful shutdown and a smoke test, built and exercised in CI
+- [ ] Deployed demo with a live URL
 
 ## Development
 

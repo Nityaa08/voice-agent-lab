@@ -8,7 +8,9 @@ uvicorn with ``websockets`` installed.
 
 Supported: the opening handshake, text and binary messages, fragmentation,
 ping/pong and close. Not supported: extensions (compression), subprotocol
-negotiation, TLS, and any HTTP request other than a WebSocket upgrade.
+negotiation, and request bodies. ``serve(..., plain_http=True)`` also passes
+GET and HEAD requests to the app, which is enough for health checks. TLS is
+available through ``ssl``, though a deployment usually ends it at a proxy.
 """
 
 from __future__ import annotations
@@ -17,8 +19,10 @@ import asyncio
 import base64
 import hashlib
 import os
+import ssl as ssl_module
 import struct
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -165,6 +169,7 @@ async def _handle(
     writer: asyncio.StreamWriter,
     max_bytes: int,
     handshake_timeout_s: float,
+    plain_http: bool,
 ) -> None:
     try:
         try:
@@ -180,13 +185,16 @@ async def _handle(
             and fields.get("upgrade", "").lower() == "websocket"
             and "upgrade" in fields.get("connection", "").lower()
         )
+        path, _, query = target.partition("?")
+        if plain_http and method in ("GET", "HEAD") and "upgrade" not in fields:
+            await _answer_http(app, method, path, query, headers, writer)
+            return
         if not upgrading or not key:
             await _refuse(writer, "426 Upgrade Required")
             return
         if fields.get("sec-websocket-version") != "13":
             await _refuse(writer, "400 Bad Request")
             return
-        path, _, query = target.partition("?")
         scope = {
             "type": "websocket",
             "asgi": {"version": "3.0"},
@@ -205,6 +213,46 @@ async def _handle(
             await writer.wait_closed()
         except Exception:
             pass
+
+
+async def _answer_http(
+    app: ASGIApp,
+    method: str,
+    path: str,
+    query: str,
+    headers: list[tuple[str, str]],
+    writer: asyncio.StreamWriter,
+) -> None:
+    """One bodiless request, one response, then the connection closes."""
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "query_string": query.encode(),
+        "headers": [(n.encode("latin-1"), v.encode("latin-1")) for n, v in headers],
+    }
+    status, sent_headers, body = 500, [], []
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict) -> None:
+        nonlocal status, sent_headers
+        if message["type"] == "http.response.start":
+            status, sent_headers = message["status"], list(message.get("headers", ()))
+        else:
+            body.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    data = b"".join(body)
+    lines = [f"HTTP/1.1 {status} {HTTPStatus(status).phrase}".encode()]
+    lines += [n + b": " + v for n, v in sent_headers if n.lower() not in (b"content-length", b"connection")]
+    lines += [f"content-length: {len(data)}".encode(), b"connection: close"]
+    writer.write(b"\r\n".join(lines) + b"\r\n\r\n" + (b"" if method == "HEAD" else data))
+    await writer.drain()
 
 
 class _Connection:
@@ -302,13 +350,15 @@ async def serve(
     *,
     max_message_bytes: int = 1_048_576,
     handshake_timeout_s: float = 10.0,
+    plain_http: bool = False,
+    ssl: ssl_module.SSLContext | None = None,
 ) -> asyncio.Server:
     """Start listening. ``port=0`` picks a free port: read it from ``server.sockets``."""
 
     def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> Awaitable[None]:
-        return _handle(app, reader, writer, max_message_bytes, handshake_timeout_s)
+        return _handle(app, reader, writer, max_message_bytes, handshake_timeout_s, plain_http)
 
-    return await asyncio.start_server(handle, host, port)
+    return await asyncio.start_server(handle, host, port, ssl=ssl)
 
 
 class WebSocketClient:
@@ -361,18 +411,24 @@ async def connect(
     *,
     headers: dict[str, str] | None = None,
     max_message_bytes: int = 1_048_576,
+    ssl: ssl_module.SSLContext | None = None,
 ) -> WebSocketClient:
-    """Open ``ws://host:port/path``. Raises :class:`WebSocketError` if the server refuses."""
+    """Open a ``ws://`` or ``wss://`` URL. Raises :class:`WebSocketError` if refused.
+
+    ``wss`` checks the server's certificate; pass ``ssl`` to trust a private one.
+    """
     parts = urlsplit(url)
-    if parts.scheme != "ws" or not parts.hostname:
-        raise ValueError("only ws:// URLs are supported")
-    port = parts.port or 80
+    if parts.scheme not in ("ws", "wss") or not parts.hostname:
+        raise ValueError("only ws:// and wss:// URLs are supported")
+    secure = parts.scheme == "wss"
+    port = parts.port or (443 if secure else 80)
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-    reader, writer = await asyncio.open_connection(parts.hostname, port)
+    context = (ssl or ssl_module.create_default_context()) if secure else None
+    reader, writer = await asyncio.open_connection(parts.hostname, port, ssl=context)
     key = base64.b64encode(os.urandom(16)).decode()
     lines = [
         f"GET {target} HTTP/1.1",
-        f"Host: {parts.hostname}:{port}",
+        f"Host: {parts.netloc.rpartition('@')[2]}",
         "Upgrade: websocket",
         "Connection: Upgrade",
         f"Sec-WebSocket-Key: {key}",
