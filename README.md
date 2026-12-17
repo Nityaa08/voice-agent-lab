@@ -541,6 +541,7 @@ Speech-to-text is wrapped the same way, for example `FallbackSTT([Backend("prima
 - **Speech-to-text keeps the current utterance's audio** (up to `max_replay_s`, default 30 s). When a stream fails, `finalize` connects the next provider and replays it. `send_audio` never connects, because it runs on the event loop.
 - **Final words are not doubled.** The replacement's transcript withdraws the finals the failed provider had given (`Transcript.retract`), unless it returns fewer words, in which case the old ones stay.
 - **Both breakers and wrappers are thread-safe to share.** A result reported after a breaker has since opened is ignored.
+- **Known limit:** the replay is not paced. Deepgram [documents a maximum of 1.25 times real time](https://developers.deepgram.com/docs/recovering-from-connection-errors-and-timeouts-when-live-streaming-audio) for streamed audio, so replaying a long utterance to it may be refused or delayed. This has not been tried against the service.
 - **Known limit:** only reported errors count. A provider that stays connected and returns nothing is not detected, and a hanging one costs its full timeout until its breaker opens.
 - **Known limit:** when every provider fails the caller hears no apology: a speech-to-text failure ends the call, and a text-to-speech failure leaves the reply silent.
 - **Known limit:** the model has no fallback, and the bundled service configures one provider of each kind.

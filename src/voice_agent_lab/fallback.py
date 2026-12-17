@@ -30,6 +30,9 @@ Known limits:
   can appear twice.
 * Words still pending when the call ends are not recovered: ``close`` does not
   connect to another provider.
+* The replay is sent as fast as the connection takes it. A service may limit
+  how fast audio can arrive (Deepgram documents 1.25 times real time), and the
+  replay is not paced.
 * A speech-to-text stream stays on the provider it moved to until the call ends.
 * The model is not covered.
 """
