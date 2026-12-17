@@ -1,8 +1,10 @@
 """Building blocks for a real-time voice agent."""
 
+from .breaker import CircuitBreaker, Permit
 from .bridge import ThreadedStream
 from .chunker import SentenceChunker, speakable_chunks
 from .evals import EvalReport, ScenarioResult, find_regressions, grade, run_eval
+from .fallback import Backend, FallbackSTT, FallbackTTS
 from .latency import LatencyTracer, StageStats, TurnTrace, percentile
 from .mediastream import create_stream_app
 from .llm import FakeLLM, LLMError, LLMProvider, Message, ToolCall
@@ -47,6 +49,11 @@ from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 __all__ = [
     "AcknowledgedOutput",
     "Agent",
+    "Backend",
+    "CircuitBreaker",
+    "FallbackSTT",
+    "FallbackTTS",
+    "Permit",
     "PlaybackError",
     "ServerConfig",
     "create_app",

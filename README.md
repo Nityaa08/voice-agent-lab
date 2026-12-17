@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls, fallback between speech providers behind circuit breakers and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. Fallback between providers is tested with fakes only, and only one real vendor has an adapter, so no switch between two live services has been made. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -516,6 +516,35 @@ With 800 calls and 64 threads, p95 was 2590 ms, event loop lag 37 ms and CPU 84%
 - **Sizing the pool.** Threads needed is about finalizes per second × seconds each, plus room for bursts.
 - **Known limit:** calls go straight into the pipeline, without sockets or phone audio conversion, so a real server will hold fewer. Simulated callers share its process. Real services also slow down and rate-limit, which fixed delays do not.
 
+### Fallback when a speech service fails
+
+`voice_agent_lab.fallback` takes providers in order of preference. `FallbackSTT` and `FallbackTTS` are providers themselves, so the pipeline is unchanged. Each `Backend` has a circuit breaker (`voice_agent_lab.breaker`): after 3 failures in a row the service is skipped for 30 s, then one trial request decides whether it is used again.
+
+```python
+from voice_agent_lab import Backend, FakeTTS, FallbackTTS, TTSError
+
+class DownTTS:
+    def synthesize(self, text, sample_rate):
+        raise TTSError("service unavailable")
+        yield
+
+primary = Backend("primary", DownTTS())
+tts = FallbackTTS([primary, Backend("spare", FakeTTS())])
+for _ in range(4):
+    list(tts.synthesize("Your order shipped.", 8_000))   # audio every time
+print(primary.breaker.state)                             # open: not asked the 4th time
+```
+
+Speech-to-text is wrapped the same way, for example `FallbackSTT([Backend("primary", DeepgramSTT()), Backend("spare", other_stt)])`. Make the wrapper once and share it between calls, so that one call's failures spare the next.
+
+- **Text-to-speech switches only before a sentence's first audio.** After that the caller has heard part of it, and the error is raised.
+- **Speech-to-text keeps the current utterance's audio** (up to `max_replay_s`, default 30 s). When a stream fails, `finalize` connects the next provider and replays it. `send_audio` never connects, because it runs on the event loop.
+- **Final words are not doubled.** The replacement's transcript withdraws the finals the failed provider had given (`Transcript.retract`), unless it returns fewer words, in which case the old ones stay.
+- **Both breakers and wrappers are thread-safe to share.** A result reported after a breaker has since opened is ignored.
+- **Known limit:** only reported errors count. A provider that stays connected and returns nothing is not detected, and a hanging one costs its full timeout until its breaker opens.
+- **Known limit:** when every provider fails the caller hears no apology: a speech-to-text failure ends the call, and a text-to-speech failure leaves the reply silent.
+- **Known limit:** the model has no fallback, and the bundled service configures one provider of each kind.
+
 ### Run and deploy
 
 `voice_agent_lab.service` runs the WebSocket server as a process, configured by environment variables, with no server package needed.
@@ -603,6 +632,10 @@ VOICE_AUTH_TOKEN=... python3 -m voice_agent_lab.smoke wss://<host>/ --no-audio -
 - **Known limit:** `finalize` stops waiting on Deepgram's `from_finalize` marker, which is not guaranteed. Without it the call takes the full `finalize_timeout_s` (1 s).
 - **Known limit:** word error rate treats "four" and "4" as different words and weighs every word equally.
 
+- **Switch at a boundary the caller cannot hear.** Between sentences for speech output, and at the end of an utterance for speech input. The cost is that a failed utterance waits for a new connection and the replay, with no partial transcripts meanwhile.
+- **Consecutive failures open a breaker, not a failure rate.** It needs no time window and is easy to reason about, but a service failing every other request never trips it.
+- **Known limit:** if a transcript result trails the audio by more than `result_lag_s` (default 1 s) and the replay buffer overflows, words can be lost; within that bound, a word can instead be repeated.
+
 - **Streaming state machine, not a batch function.** Real calls never hand you the whole recording. `detect_segments` is a thin wrapper over the streaming class, so both paths share one implementation and one set of tests.
 - **Boundaries are back-dated, detection is not.** A `speech_start` is only confirmed after `min_speech_ms`, but its `time_ms` points at where the speech actually began. `detected_at_ms` records when the detector knew.
 - **Interruption is judged on how long the sound lasted, not on elapsed time.** The VAD only confirms a sound has ended after `min_silence_ms`, so a wall-clock timer would count that wait and treat a 300 ms "mm-hm" as an interruption. `StreamingVAD.speech_ms` stops at the last voiced frame.
@@ -654,6 +687,8 @@ VOICE_AUTH_TOKEN=... python3 -m voice_agent_lab.smoke wss://<host>/ --no-audio -
 | Deploy the standard-library server | No packages in the image, and health checks and draining are tested over real sockets | uvicorn is hardened, but closes WebSockets as it shuts down unless draining is added around it, and could not be installed where this was written | The service takes public traffic |
 | Drain on SIGTERM, with a deadline | A deploy does not cut people off mid-sentence, and cannot hang forever | Stopping at once is simpler but drops every call on every release | Calls routinely outlast the deadline |
 | Cap calls and refuse the rest | Calls already in progress keep their reply times | Queueing leaves a caller in silence; no cap slows everyone | Capacity is scaled automatically |
+| Fallback wrapped around providers, with a breaker per service | The pipeline and adapters stay unchanged | A routing service or framework adds health probes and configuration, at the cost of another moving part | There are several vendors in production |
+| Replay the utterance's audio to the backup | The caller does not have to repeat themselves | Running two transcribers at once switches instantly but pays for both on every call | Replay delay shows up in latency traces |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
 
 ## Roadmap
@@ -689,6 +724,9 @@ VOICE_AUTH_TOKEN=... python3 -m voice_agent_lab.smoke wss://<host>/ --no-audio -
 - [x] A cap on concurrent calls, so that a full server refuses instead of slowing everyone
 - [x] Container image, health checks, graceful shutdown and a smoke test, built and exercised in CI
 - [ ] Deployed demo with a live URL
+- [x] Fallback between speech providers with circuit breakers (tested with fakes)
+- [ ] Failover verified between two live services
+- [ ] A spoken apology when no provider is left
 
 ## Development
 

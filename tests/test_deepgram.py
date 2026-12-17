@@ -252,3 +252,15 @@ def test_default_connector_explains_a_missing_package(monkeypatch):
     monkeypatch.setitem(sys.modules, "websockets.sync.client", None)
     with pytest.raises(STTError, match="pip install"):
         DeepgramSTT("k").open_stream(16_000)
+
+
+def test_a_connection_lost_while_finalizing_is_an_error():
+    class DropsOnFinalize(FakeSocket):
+        def send(self, data):
+            super().send(data)
+            if isinstance(data, str):
+                self.dropped = True
+
+    stream = open_stream(DropsOnFinalize())
+    with pytest.raises(STTError, match="closed the connection"):
+        stream.finalize()

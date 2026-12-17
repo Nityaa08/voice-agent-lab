@@ -34,6 +34,7 @@ class Transcript:
     is_final: bool
     speech_final: bool = False  # the provider's own end-of-utterance signal
     confidence: float | None = None
+    retract: int = 0  # earlier final results this one withdraws, after a failover
 
 
 class STTStream(Protocol):
@@ -60,6 +61,8 @@ class UtteranceBuffer:
         self._partial = ""
 
     def add(self, transcript: Transcript) -> None:
+        if transcript.retract:
+            del self._finals[-transcript.retract :]
         if not transcript.is_final:
             self._partial = transcript.text
             return

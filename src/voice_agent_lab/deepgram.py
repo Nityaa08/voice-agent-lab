@@ -159,13 +159,15 @@ class DeepgramStream:
         """Ask for buffered words now and wait for them.
 
         Deepgram marks the answer ``from_finalize`` but does not guarantee to
-        send it, so the wait is capped at ``finalize_timeout_s``.
+        send it, so the wait is capped at ``finalize_timeout_s``. A connection
+        lost while waiting raises ``STTError``.
         """
         self._require_open()
         self._send_control("Finalize")
         return self._read_until(
             lambda message: message.get("from_finalize") is True,
             self._config.finalize_timeout_s,
+            lost_is_error=True,
         )
 
     def keep_alive(self) -> None:
@@ -202,13 +204,19 @@ class DeepgramStream:
     def _send_control(self, kind: str) -> None:
         self._send(json.dumps({"type": kind}))
 
-    def _read_until(self, done: Callable[[dict], bool], timeout_s: float) -> list[Transcript]:
+    def _read_until(
+        self, done: Callable[[dict], bool], timeout_s: float, lost_is_error: bool = False
+    ) -> list[Transcript]:
         deadline = time.monotonic() + timeout_s
         results: list[Transcript] = []
         while (remaining := deadline - time.monotonic()) > 0:
             try:
                 raw = self._connection.recv(timeout=remaining)
-            except (TimeoutError, EOFError):
+            except TimeoutError:
+                break
+            except EOFError as error:
+                if lost_is_error:
+                    raise STTError("Deepgram closed the connection") from error
                 break
             transcript = parse_message(raw)
             if transcript:
