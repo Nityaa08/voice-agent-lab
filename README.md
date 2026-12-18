@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls, fallback between speech providers behind circuit breakers and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. Fallback between providers is tested with fakes only, and only one real vendor has an adapter, so no switch between two live services has been made. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls, a compliance gate for AI disclosure, recording consent and opt-out, fallback between speech providers behind circuit breakers and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. Fallback between providers is tested with fakes only, and only one real vendor has an adapter, so no switch between two live services has been made. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -590,6 +590,33 @@ VOICE_AUTH_TOKEN=... python3 -m voice_agent_lab.smoke wss://<host>/ --no-audio -
 - **Known limit:** the service does not serve the Twilio webhook or media stream, and does not write the call log.
 - **Known limit:** a new version replaces the old one; there is no gradual rollout or automatic rollback.
 
+### Compliance: AI disclosure, recording consent and opt-out
+
+`voice_agent_lab.compliance` provides the mechanism for three obligations that phone agents commonly face. The rules differ by country, state and kind of call, so the module encodes none of them: a `CompliancePolicy` records what a deployment has decided, and the deployment is responsible for checking that against the law that applies to it.
+
+- `ComplianceGate` is one small state machine per call. `opening_lines()` gives what to say first (an AI disclosure, and a recording notice or a consent question). `hear(text)` screens each thing the caller says before the model sees it and returns a `Reply`: fixed text to speak, and whether to hang up.
+- Recording has three modes. `off` records nothing. `notice` tells the caller and records until they say to stop. `explicit` asks first and records nothing until the answer is yes. An unclear answer is asked again, and after `max_consent_attempts` counts as no.
+- A caller who asks whether they are talking to a machine always gets a truthful answer, even when the opening disclosure is switched off.
+- A caller who asks not to be called again ends the call, stops recording and sets `gate.opted_out`, so the application can add the number to its do-not-call list.
+- `ConsentGatedSink` wraps a call recorder and passes on finished turns only while `gate.may_record` is true.
+- The gate's audit trail (`gate.events`) holds the kind and time of each decision and never the caller's words.
+- `VoicePipeline(screen=...)` takes a function that sees the caller's words first. If it returns text, that text is spoken and the model is not asked.
+
+```python
+from voice_agent_lab import ComplianceGate, CompliancePolicy, ConsentGatedSink
+
+gate = ComplianceGate(CompliancePolicy(agent_name="Asha", business_name="Acme", recording="explicit"))
+for line in gate.opening_lines():
+    ...                                   # speak each line
+pipeline = VoicePipeline(
+    stt, llm, tts, output,
+    on_turn=ConsentGatedSink(gate, call_recorder).on_turn,
+    screen=lambda text: gate.hear(text).say or None,
+)
+```
+
+Phrase matching is simple on purpose: anything it cannot classify is "unclear", and unclear never counts as consent. It matches English only.
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -728,6 +755,9 @@ VOICE_AUTH_TOKEN=... python3 -m voice_agent_lab.smoke wss://<host>/ --no-audio -
 - [x] Fallback between speech providers with circuit breakers (tested with fakes)
 - [ ] Failover verified between two live services
 - [ ] A spoken apology when no provider is left
+- [x] Compliance gate: AI disclosure, recording consent and opt-out handling (English phrases only)
+- [ ] Opening lines spoken automatically at the start of a call, and a hang-up wired to the gate
+- [ ] Consent and opt-out phrases for languages other than English
 
 ## Development
 

@@ -2,6 +2,7 @@
 
 from .breaker import CircuitBreaker, Permit
 from .bridge import ThreadedStream
+from .compliance import ComplianceGate, CompliancePolicy, ConsentGatedSink, Reply
 from .chunker import SentenceChunker, speakable_chunks
 from .evals import EvalReport, ScenarioResult, find_regressions, grade, run_eval
 from .fallback import Backend, FallbackSTT, FallbackTTS
@@ -47,6 +48,10 @@ from .webhook import create_webhook_app, twilio_signature, verify_signature
 from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
 
 __all__ = [
+    "ComplianceGate",
+    "CompliancePolicy",
+    "ConsentGatedSink",
+    "Reply",
     "AcknowledgedOutput",
     "Agent",
     "Backend",

@@ -164,6 +164,10 @@ _OUTCOMES = {"response_finished", "cancelled", "interrupted", "response_failed",
 class VoicePipeline:
     """Create one per call and run it once.
 
+    ``screen`` sees the caller's words before the model does. If it returns
+    text, that text is spoken instead of a model reply (for example a
+    compliance answer); ``None`` lets the model answer as usual.
+
     ``history`` holds the conversation as the caller experienced it, without
     the system prompt. ``latency`` holds the timings of each turn; pass one
     ``tracer`` to several pipelines to report on all their calls together.
@@ -180,6 +184,7 @@ class VoicePipeline:
         tracer: LatencyTracer | None = None,
         on_turn: Callable[[FinishedTurn], None] | None = None,
         executor: Executor | None = None,
+        screen: Callable[[str], str | None] | None = None,
     ) -> None:
         self.config = config or PipelineConfig()
         self.history: list[Message] = []
@@ -187,6 +192,7 @@ class VoicePipeline:
         self._trace: TurnTrace | None = None
         self._on_turn = on_turn
         self._executor = executor
+        self._screen = screen
         self._turn_text = ""
         self._turn_heard: list[str] = []
         self._turn_reported = True  # there is no turn yet
@@ -288,13 +294,16 @@ class VoicePipeline:
             self._emit("no_words", turn_id)
             return
         self._emit("response_started", turn_id, text)
-        self._reply = asyncio.create_task(self._respond(turn_id, text, trace))
+        fixed = self._screen(text) if self._screen else None
+        self._reply = asyncio.create_task(self._respond(turn_id, text, trace, fixed))
 
-    async def _respond(self, turn_id: int, text: str, trace: TurnTrace) -> None:
+    async def _respond(
+        self, turn_id: int, text: str, trace: TurnTrace, fixed: str | None = None
+    ) -> None:
         system = self.config.system_prompt
         messages = [Message("system", system)] if system else []
         messages += [*self.history, Message("user", text)]
-        audio = ThreadedStream(self._synthesise(messages, trace), self.config.queue_chunks)
+        audio = ThreadedStream(self._synthesise(messages, trace, fixed), self.config.queue_chunks)
         heard = self._turn_heard
         speaking = False
         try:
@@ -322,9 +331,12 @@ class VoicePipeline:
                 self.history.append(Message("assistant", " ".join(heard)))
         self._release(turn_id)
 
-    def _synthesise(self, messages: list[Message], trace: TurnTrace) -> Iterator[SpeechChunk]:
+    def _synthesise(
+        self, messages: list[Message], trace: TurnTrace, fixed: str | None = None
+    ) -> Iterator[SpeechChunk]:
         """The blocking half of a reply; it runs in the worker thread."""
-        deltas = _marking(self._llm.stream(messages), trace, "first_token")
+        source = iter([fixed]) if fixed else self._llm.stream(messages)
+        deltas = _marking(source, trace, "first_token")
         sentences = _marking(speakable_chunks(deltas), trace, "first_sentence")
         audio = speak(sentences, self._tts, self.config.output_sample_rate, mark_ends=True)
         yield from _marking(audio, trace, "first_audio", lambda chunk: bool(chunk.samples))
