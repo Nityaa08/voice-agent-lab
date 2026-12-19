@@ -4,7 +4,7 @@ Building blocks for a real-time voice agent in Python, built in the open and kep
 
 A voice agent is a pipeline: caller audio → voice activity detection → speech-to-text → LLM → text-to-speech → audio back. Every stage adds latency, and the caller is waiting in silence the whole time. This repo builds that pipeline one tested piece at a time, with latency measured per stage.
 
-**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls, a compliance gate for AI disclosure, recording consent and opt-out, fallback between speech providers behind circuit breakers and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. Fallback between providers is tested with fakes only, and only one real vendor has an adapter, so no switch between two live services has been made. The rest is on the roadmap below.
+**Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls, a compliance gate for AI disclosure, recording consent and opt-out, cost-per-minute metering, fallback between speech providers behind circuit breakers and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. Fallback between providers is tested with fakes only, and only one real vendor has an adapter, so no switch between two live services has been made. The rest is on the roadmap below.
 
 ## Why this exists
 
@@ -617,6 +617,47 @@ pipeline = VoicePipeline(
 
 Phrase matching is simple on purpose: anything it cannot classify is "unclear", and unclear never counts as consent. It matches English only.
 
+### Cost per minute
+
+`voice_agent_lab.cost` counts what a call uses and prices it. Each paid stage is billed in a different unit, so the meter counts each one: seconds of caller audio (speech-to-text), tokens in and out (model), characters (text-to-speech) and seconds of call (telephony).
+
+- `MeteredSTT`, `MeteredLLM`, `MeteredToolLLM` and `MeteredTTS` wrap any provider and feed a shared `UsageMeter`, so the pipeline is unchanged. The meter is thread-safe.
+- The whole conversation history is counted as input on every model request, because that is what the model reads and what is billed. Input tokens therefore grow faster than the call is long.
+- A sentence cut off by an interruption still counts as synthesised, because the request was made.
+- There are no built-in prices. `Rates` has no defaults: prices differ by vendor and plan and change, so they are always passed in.
+- Tokens are estimated at four characters each (English) unless real counts are recorded with `add_llm_usage`. Other scripts need more tokens per character.
+- Call length defaults to the caller audio sent; record the real length with `add_call_seconds` if silence is not streamed.
+
+```python
+from voice_agent_lab import MeteredLLM, MeteredSTT, MeteredTTS, Rates, UsageMeter
+
+meter = UsageMeter()
+pipeline = VoicePipeline(
+    MeteredSTT(stt, meter), MeteredLLM(llm, meter), MeteredTTS(tts, meter), output,
+)
+await pipeline.run(frames)
+
+rates = Rates(                      # example numbers, not any vendor's prices
+    stt_per_minute=0.01, llm_input_per_million_tokens=1.0,
+    llm_output_per_million_tokens=4.0, tts_per_million_characters=20.0,
+    telephony_per_minute=0.02,
+)
+print(meter.cost(rates).table("USD"))
+```
+
+Output for a simulated two-minute call with six turns (example rates above; token counts estimated):
+
+```
+stage               cost   share
+stt               0.0200     23%
+llm_input         0.0018      2%
+llm_output        0.0012      1%
+tts               0.0240     28%
+telephony         0.0400     46%
+total             0.0870
+over 120.0 s of call: 0.0435 USD per minute
+```
+
 ## Design notes
 
 - **A plain ASGI app.** The protocol needs no routing or request models, so the package keeps zero runtime dependencies and the tests drive the app directly. FastAPI or Starlette can mount it.
@@ -718,6 +759,7 @@ Phrase matching is simple on purpose: anything it cannot classify is "unclear", 
 | Fallback wrapped around providers, with a breaker per service | The pipeline and adapters stay unchanged | A routing service or framework adds health probes and configuration, at the cost of another moving part | There are several vendors in production |
 | Replay the utterance's audio to the backup | The caller does not have to repeat themselves | Running two transcribers at once switches instantly but pays for both on every call | Replay delay shows up in latency traces |
 | Word error rate written here | Small, and the normalisation rules are explicit | A library such as `jiwer` offers more measures and transforms | More than WER is needed |
+| Per-request cost counted from wrapped providers | Pipeline and providers stay unchanged, and each unit is counted where it is billed | Reading vendor invoices or usage endpoints is exact but arrives late and differs per vendor | A vendor's reported usage is available per call (`add_llm_usage` takes it) |
 
 ## Roadmap
 
@@ -758,6 +800,8 @@ Phrase matching is simple on purpose: anything it cannot classify is "unclear", 
 - [x] Compliance gate: AI disclosure, recording consent and opt-out handling (English phrases only)
 - [ ] Opening lines spoken automatically at the start of a call, and a hang-up wired to the gate
 - [ ] Consent and opt-out phrases for languages other than English
+- [x] Cost per minute: metering of speech, model, synthesis and call time, with caller-supplied rates
+- [ ] Cost reported per call in the call log, with vendor-reported token counts
 
 ## Development
 
