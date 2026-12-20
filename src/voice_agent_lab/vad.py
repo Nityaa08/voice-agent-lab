@@ -112,6 +112,10 @@ class StreamingVAD:
         frames = self._frame_index - self._silent_run - self._start_frame
         return frames * self.config.frame_ms
 
+    def _is_voiced(self, level_db: float) -> bool:
+        """Decide whether one frame's level counts as speech. Subclasses may override."""
+        return level_db > self.config.threshold_db
+
     def process(self, frame: Sequence[int]) -> VADEvent | None:
         cfg = self.config
         if len(frame) != cfg.samples_per_frame:
@@ -119,7 +123,7 @@ class StreamingVAD:
 
         index = self._frame_index
         self._frame_index += 1
-        voiced = rms_dbfs(frame) > cfg.threshold_db
+        voiced = self._is_voiced(rms_dbfs(frame))
         detected_at = (index + 1) * cfg.frame_ms
 
         if not self._speaking:

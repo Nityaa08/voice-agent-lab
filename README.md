@@ -37,6 +37,19 @@ $ python -m voice_agent_lab.vad call.wav --min-silence-ms 400
 1 segment(s) in 1.60s of audio
 ```
 
+`voice_agent_lab.adaptive_vad.AdaptiveVAD` is a drop-in replacement for noisy lines.
+
+- Same events and interface as `StreamingVAD` (`process`, `flush`, `speaking`, `speech_ms`), so it can be swapped in anywhere a VAD is used.
+- The threshold is the tracked background noise plus `margin_db` (default 12 dB), clamped between -60 and -20 dBFS. The floor is measured over the first `calibration_ms` (default 300 ms), falls quickly when the line gets quieter, rises slowly when it gets louder, and is frozen while speech is open.
+- On a synthetic call with noise at about -35 dBFS, the fixed -40 dBFS detector reports one segment covering the whole call (0 to 2500 ms); the adaptive detector reports the real utterance (500 to 1500 ms).
+- Limits: the first `calibration_ms` of a stream is treated as background, so speech in that window is not detected; a steady noise that jumps by more than `margin_db` in one step is mistaken for speech until a quiet frame lets the floor re-learn. `PipelineConfig` still builds a fixed-threshold `StreamingVAD`; wiring the adaptive one in is not done yet.
+
+```python
+from voice_agent_lab import AdaptiveVAD, AdaptiveVADConfig
+
+vad = AdaptiveVAD(AdaptiveVADConfig(margin_db=12.0, calibration_ms=300))
+```
+
 `voice_agent_lab.telephony` converts between phone-network audio and what speech models expect.
 
 - G.711 μ-law encoder and decoder (8-bit companded ↔ 16-bit PCM), checked against reference byte values and a round-trip error bound.
@@ -725,6 +738,7 @@ over 120.0 s of call: 0.0435 USD per minute
 | Decision | Why | Alternative, and why not yet | Revisit when |
 |---|---|---|---|
 | Energy-based VAD first | No dependencies, every rule is inspectable, gives a baseline | A neural VAD handles noise better but adds a model and a runtime | There is an eval set of noisy calls to compare them on |
+| Noise floor tracked per stream, threshold = floor + margin | One fixed level fails on a noisy line, and tracking needs no model or dependency | A neural VAD is more robust to non-stationary noise but adds a model and a runtime | The eval set shows the energy detector failing on noises it cannot track |
 | Fixed silence window for end of turn | Predictable, and the delay is a number that can be logged | Judging from the words or a turn-detection model needs transcripts and labelled examples | Transcripts and evals are in place |
 | Turn logic as a state machine without I/O | Every rule is a plain unit test | Callbacks or tasks inside the class would tie the rules to timing and a transport | Not planned; the async pipeline wraps it |
 | Interruption judged by sound duration | Works before any transcript exists, in any language | Word-based rules can let "stop" through but depend on STT speed and a word list | The pipeline delivers partials during playback |
@@ -764,6 +778,8 @@ over 120.0 s of call: 0.0435 USD per minute
 ## Roadmap
 
 - [x] Streaming VAD with endpointing
+- [x] Adaptive noise-floor threshold for the VAD
+- [ ] Use the adaptive VAD in the pipeline configuration
 - [x] Telephony audio: μ-law codec and 8 kHz ↔ 16 kHz resampling
 - [x] Turn manager: listening / thinking / speaking states with barge-in
 - [x] Provider-agnostic STT interface, fake provider, Deepgram adapter and word error rate
