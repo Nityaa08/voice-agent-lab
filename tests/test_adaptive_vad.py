@@ -127,3 +127,18 @@ def test_wrong_frame_size_is_rejected():
 def test_bad_config_is_rejected(kwargs):
     with pytest.raises(ValueError):
         AdaptiveVADConfig(**kwargs)
+
+
+def test_known_limit_a_large_noise_step_is_taken_for_speech():
+    # Noise jumps from about -35 dBFS to about -17 dBFS, 18 dB up and above the 12 dB margin.
+    # The floor is frozen while speech is open, so it is not re-learned until the noise stops.
+    audio = noise(500, 1000) + noise(3000, 8000, 5)
+    vad = AdaptiveVAD()
+    events = run(vad, audio, flush=False)
+    assert [(e.kind, e.time_ms) for e in events] == [("speech_start", 500)]
+    assert vad.speaking
+
+
+def test_speech_in_the_calibration_window_is_reported_late():
+    events = run(AdaptiveVAD(AdaptiveVADConfig(calibration_ms=300)), tone(1000) + [0] * RATE)
+    assert [(e.kind, e.time_ms) for e in events] == [("speech_start", 300), ("speech_end", 1000)]
