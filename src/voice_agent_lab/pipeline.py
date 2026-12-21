@@ -61,7 +61,8 @@ from .llm import LLMError, LLMProvider, Message
 from .stt import STTProvider, STTStream, Transcript, UtteranceBuffer
 from .tts import SpeechChunk, TTSError, TTSProvider, speak
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
-from .vad import StreamingVAD, VADConfig
+from .adaptive_vad import make_vad
+from .vad import VADConfig
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ class PipelineConfig:
     system_prompt: str | None = None
     output_sample_rate: int = 16_000
     queue_chunks: int = 20  # synthesised chunks allowed to wait for playback
+    # a VADConfig gives the fixed-threshold detector, an AdaptiveVADConfig the adaptive one
     vad: VADConfig = field(default_factory=VADConfig)
     turn: TurnConfig = field(default_factory=TurnConfig)
 
@@ -202,7 +204,7 @@ class VoicePipeline:
         self._tts = tts
         self._output = output
         self._on_event = on_event
-        self._vad = StreamingVAD(self.config.vad)
+        self._vad = make_vad(self.config.vad)
         self._turns = TurnManager(self.config.turn)
         self._words = UtteranceBuffer()
         self._reply: asyncio.Task[None] | None = None

@@ -86,3 +86,10 @@ class AdaptiveVAD(StreamingVAD):
             rate = cfg.fall_rate if level_db < self._floor_db else cfg.rise_rate
             self._floor_db += rate * (level_db - self._floor_db)
         return voiced
+
+
+def make_vad(config: VADConfig) -> StreamingVAD:
+    """The detector a configuration describes: adaptive for an :class:`AdaptiveVADConfig`."""
+    if isinstance(config, AdaptiveVADConfig):
+        return AdaptiveVAD(config)
+    return StreamingVAD(config)

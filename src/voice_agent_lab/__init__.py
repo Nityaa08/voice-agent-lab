@@ -53,7 +53,7 @@ from .tools import (
 )
 from .tts import FakeTTS, SpeechChunk, TTSError, TTSProvider, speak
 from .turn import TurnAction, TurnConfig, TurnManager, TurnState
-from .adaptive_vad import AdaptiveVAD, AdaptiveVADConfig
+from .adaptive_vad import AdaptiveVAD, AdaptiveVADConfig, make_vad
 from .vad import StreamingVAD, VADConfig, VADEvent, detect_segments, rms_dbfs
 from .webhook import create_webhook_app, twilio_signature, verify_signature
 from .wer import WERResult, corpus_wer, normalize_words, word_error_rate
@@ -145,6 +145,7 @@ __all__ = [
     "check_arguments",
     "corpus_wer",
     "detect_segments",
+    "make_vad",
     "mulaw_decode",
     "mulaw_encode",
     "normalize_for_speech",

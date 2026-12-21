@@ -18,7 +18,9 @@ Known limits:
 
 * The caller starts a line only after the previous reply has started, so a
   caller who pauses mid-sentence and carries on is not simulated.
-* No background noise, echo, packet loss or phone-line coding.
+* Background noise is white and steady (``Scenario.noise_db``). There is no
+  echo, packet loss, phone-line coding or non-steady noise such as a passing
+  car or other voices.
 * Faster than real time, interruption timing depends on how promptly the event
   loop wakes. Keep replies that are to be interrupted comfortably long.
 """
@@ -26,6 +28,8 @@ Known limits:
 from __future__ import annotations
 
 import asyncio
+import math
+import random
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from typing import AsyncIterator, Iterator
@@ -76,12 +80,27 @@ class CallerTurn:
 
 @dataclass(frozen=True)
 class Scenario:
+    """The caller's side of a call.
+
+    ``noise_db`` adds steady white noise with that RMS level (dBFS) to every
+    frame the caller sends, speech and pauses alike. ``lead_in_ms`` is noise
+    (or silence) before the first line, which an adaptive detector needs to
+    measure the background. ``noise_seed`` makes the noise repeatable.
+    """
+
     name: str
     turns: tuple[CallerTurn, ...]
+    noise_db: float | None = None
+    lead_in_ms: int = 0
+    noise_seed: int = 0
 
     def __post_init__(self) -> None:
         if not self.name or not self.turns:
             raise ValueError("a scenario needs a name and at least one turn")
+        if self.noise_db is not None and self.noise_db >= 0:
+            raise ValueError("noise_db must be below 0 dBFS")
+        if self.lead_in_ms < 0:
+            raise ValueError("lead_in_ms must not be negative")
         if self.turns[0].barge_in_after_ms is not None:
             raise ValueError("the first turn has no reply to interrupt")
 
@@ -170,6 +189,14 @@ class _Caller:
         self, scenario: Scenario, config: PipelineConfig, voice: TTSProvider, speed: float
     ) -> None:
         self._turns = scenario.turns
+        self._lead_in_ms = scenario.lead_in_ms
+        self._noise = random.Random(scenario.noise_seed)
+        # uniform noise in +-a has RMS a / sqrt(3)
+        self._noise_peak = (
+            None
+            if scenario.noise_db is None
+            else 32768 * 10 ** (scenario.noise_db / 20) * math.sqrt(3)
+        )
         self._vad = config.vad
         self._voice = voice
         self._interval = config.vad.frame_ms / 1000 / speed
@@ -190,23 +217,35 @@ class _Caller:
     async def frames(self) -> AsyncIterator[list[int]]:
         # silence long enough for the VAD to decide that a line has ended
         tail = self._frames_in(self._vad.min_silence_ms) + 2
-        silence = [0] * self._vad.samples_per_frame
+        for _ in range(self._frames_in(self._lead_in_ms)):
+            yield await self._pace(self._quiet())
         for index, turn in enumerate(self._turns):
             self._current = index
             for frame in self._speech(turn):
-                yield await self._pace(frame)
+                yield await self._pace(self._with_noise(frame))
             for _ in range(tail):
-                yield await self._pace(silence)
+                yield await self._pace(self._quiet())
             following = self._turns[index + 1 : index + 2]
             delay = following[0].barge_in_after_ms if following else None
             if delay is None:
                 while self._busy():
-                    yield await self._pace(silence)
+                    yield await self._pace(self._quiet())
                 continue
             while self._busy() and not self._speaking(index):
-                yield await self._pace(silence)
+                yield await self._pace(self._quiet())
             for _ in range(self._frames_in(delay)):
-                yield await self._pace(silence)
+                yield await self._pace(self._quiet())
+
+    def _quiet(self) -> list[int]:
+        """A frame with nobody speaking: silence, or the background noise."""
+        return self._with_noise([0] * self._vad.samples_per_frame)
+
+    def _with_noise(self, frame: list[int]) -> list[int]:
+        peak = self._noise_peak
+        if peak is None:
+            return frame
+        uniform = self._noise.uniform
+        return [max(-32768, min(32767, round(s + uniform(-peak, peak)))) for s in frame]
 
     def _speech(self, turn: CallerTurn) -> Iterator[list[int]]:
         size = self._vad.samples_per_frame

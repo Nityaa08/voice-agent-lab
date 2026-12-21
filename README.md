@@ -42,13 +42,32 @@ $ python -m voice_agent_lab.vad call.wav --min-silence-ms 400
 - Same events and interface as `StreamingVAD` (`process`, `flush`, `speaking`, `speech_ms`), so it can be swapped in anywhere a VAD is used.
 - The threshold is the tracked background noise plus `margin_db` (default 12 dB), clamped between -60 and -20 dBFS. The floor is measured over the first `calibration_ms` (default 300 ms), falls quickly when the line gets quieter, rises slowly when it gets louder, and is frozen while speech is open.
 - On a synthetic call with noise at about -35 dBFS, the fixed -40 dBFS detector reports one segment covering the whole call (0 to 2500 ms); the adaptive detector reports the real utterance (500 to 1500 ms).
-- Limits: the first `calibration_ms` of a stream is treated as background, so speech in that window is not detected; a steady noise that jumps by more than `margin_db` in one step is mistaken for speech until a quiet frame lets the floor re-learn. `PipelineConfig` still builds a fixed-threshold `StreamingVAD`; wiring the adaptive one in is not done yet.
+- Limits: the first `calibration_ms` of a stream is treated as background, so speech in that window is not detected; a steady noise that jumps by more than `margin_db` in one step is mistaken for speech until a quiet frame lets the floor re-learn. Pass the adaptive config to the pipeline to use it there (see below).
 
 ```python
 from voice_agent_lab import AdaptiveVAD, AdaptiveVADConfig
 
 vad = AdaptiveVAD(AdaptiveVADConfig(margin_db=12.0, calibration_ms=300))
 ```
+
+`PipelineConfig(vad=...)` accepts either config and builds the matching detector (`make_vad`), so the adaptive VAD runs inside the whole pipeline:
+
+```python
+from voice_agent_lab import AdaptiveVADConfig, PipelineConfig
+
+config = PipelineConfig(vad=AdaptiveVADConfig())
+```
+
+Simulated calls can now have a noisy line: `Scenario(..., noise_db=-35.0, lead_in_ms=400)` mixes steady white noise at that RMS level (dBFS) into everything the caller sends, after a noise-only lead-in that the adaptive detector uses to measure the background. With the simulated caller's voice at about -21 dBFS (the fake text-to-speech tone) and the same two-turn scenario, a sweep of the noise level gave:
+
+| Noise (dBFS) | Fixed -40 dBFS | Adaptive, 12 dB margin | Adaptive, 6 dB margin |
+|---|---|---|---|
+| none, -60, -50, -45 | pass | pass | pass |
+| -40, -38, -35 | fail | pass | pass |
+| -32, -30, -28 | fail | fail | pass |
+| -25, -22 | fail | pass | pass |
+
+"Fail" means the agent never saw the caller finish, so the call was never answered. The 12 dB column passes at -25 and -22 only because the threshold is clamped at -20 dBFS and the speech plus noise just exceeds it (-19.4 dBFS at -25); it is not a sign the detector copes with loud noise. The tests (`tests/test_noisy_calls.py`) pin the -35 case, the fixed detector's failure, and the -30 case where the margin has to be lowered. A line this loud with speech this close to the noise needs a model-based VAD or noise suppression, not a threshold.
 
 `voice_agent_lab.telephony` converts between phone-network audio and what speech models expect.
 
@@ -684,7 +703,7 @@ over 120.0 s of call: 0.0435 USD per minute
 - **Evaluate through the real pipeline.** The harness replaces only the caller and the providers, so a change to endpointing or barge-in settings shows up as a pass or a failure.
 - **Task completion and word error rate stay separate.** One says whether the call did its job, the other where it may have gone wrong.
 - **Phrase checks, not a model as judge.** They are deterministic and free, but match words rather than meaning.
-- **Known limit:** the caller always waits for a reply to start before the next line, so pausing mid-sentence and carrying on is not simulated. There is no noise, echo or packet loss.
+- **Known limit:** the caller always waits for a reply to start before the next line, so pausing mid-sentence and carrying on is not simulated. The only noise is steady white noise (`Scenario.noise_db`); there is no echo, packet loss or non-steady noise such as a passing car.
 - **Known limit:** each scenario runs once. A real model varies between runs, so one pass is weak evidence.
 
 - **Marks inside the pipeline, not wrappers around providers.** A timestamp belongs to a turn, and only the pipeline knows which turn a piece of text or audio is for. A cancelled reply's thread can only write to its own turn's trace.
@@ -779,7 +798,7 @@ over 120.0 s of call: 0.0435 USD per minute
 
 - [x] Streaming VAD with endpointing
 - [x] Adaptive noise-floor threshold for the VAD
-- [ ] Use the adaptive VAD in the pipeline configuration
+- [x] Use the adaptive VAD in the pipeline configuration, with noisy simulated calls
 - [x] Telephony audio: μ-law codec and 8 kHz ↔ 16 kHz resampling
 - [x] Turn manager: listening / thinking / speaking states with barge-in
 - [x] Provider-agnostic STT interface, fake provider, Deepgram adapter and word error rate
