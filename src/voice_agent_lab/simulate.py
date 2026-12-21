@@ -32,7 +32,7 @@ import math
 import random
 from concurrent.futures import Executor
 from dataclasses import dataclass
-from typing import AsyncIterator, Iterator
+from typing import AsyncIterator, Callable, Iterator
 
 from .latency import LatencyTracer
 from .llm import LLMProvider
@@ -137,16 +137,22 @@ async def simulate_call(
     timeout_s: float = 120.0,
     tracer: LatencyTracer | None = None,
     executor: Executor | None = None,
+    on_frame: Callable[[list[int]], None] | None = None,
+    on_event: Callable[[PipelineEvent], None] | None = None,
 ) -> CallRecord:
     """Run ``scenario`` against ``agent`` and record what happened.
 
     A provider crash or a hang is returned in ``CallRecord.error`` rather than
     raised, so that one bad call does not stop a run of many.
+
+    ``on_frame`` is called with every frame the caller sends and ``on_event``
+    with every pipeline event, in order, from the event loop's thread. They
+    let a caller draw the call (a waveform, a timeline); they must not block.
     """
     if speed <= 0 or timeout_s <= 0:
         raise ValueError("speed and timeout_s must be positive")
     config = config or PipelineConfig()
-    caller = _Caller(scenario, config, voice or FakeTTS(), speed)
+    caller = _Caller(scenario, config, voice or FakeTTS(), speed, on_frame, on_event)
     pipeline = VoicePipeline(
         agent.stt,
         agent.llm,
@@ -186,8 +192,16 @@ class _Response:
 
 class _Caller:
     def __init__(
-        self, scenario: Scenario, config: PipelineConfig, voice: TTSProvider, speed: float
+        self,
+        scenario: Scenario,
+        config: PipelineConfig,
+        voice: TTSProvider,
+        speed: float,
+        on_frame: Callable[[list[int]], None] | None = None,
+        on_event: Callable[[PipelineEvent], None] | None = None,
     ) -> None:
+        self._on_frame = on_frame
+        self._on_event = on_event
         self._turns = scenario.turns
         self._lead_in_ms = scenario.lead_in_ms
         self._noise = random.Random(scenario.noise_seed)
@@ -204,6 +218,8 @@ class _Caller:
         self._responses: dict[int, _Response] = {}
 
     def on_event(self, event: PipelineEvent) -> None:
+        if self._on_event is not None:
+            self._on_event(event)
         response = self._responses.get(event.turn_id)
         if response is None:  # response_started, or no_words with nothing before it
             heard = event.detail if event.kind == "response_started" else ""
@@ -262,6 +278,8 @@ class _Caller:
 
     async def _pace(self, frame: list[int]) -> list[int]:
         await asyncio.sleep(self._interval)
+        if self._on_frame is not None:
+            self._on_frame(frame)
         return frame
 
     def _busy(self) -> bool:

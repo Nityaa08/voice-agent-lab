@@ -6,6 +6,21 @@ A voice agent is a pipeline: caller audio → voice activity detection → speec
 
 **Status: early.** Voice activity detection, endpointing, telephony audio conversion, turn-taking, the speech-to-text layer, streaming model replies with sentence chunking, text normalisation, the text-to-speech layer, the async pipeline that joins them, per-stage latency tracing, a simulated-caller eval harness, a WebSocket audio server, a signed telephony webhook with a Twilio-style media-stream bridge, tool calling with time limits and filler phrases, a PostgreSQL call log, a load test with simulated concurrent calls, a compliance gate for AI disclosure, recording consent and opt-out, cost-per-minute metering, fallback between speech providers behind circuit breakers and a container image with health checks and graceful shutdown are done. Nothing has been deployed to a cloud service yet. The pipeline has been run with the fake providers only, so there are no real-world latency or accuracy figures yet. The server app is tested with an in-memory client and, through a built-in standard-library WebSocket layer, over real localhost TCP sockets; it has not yet run under uvicorn with a third-party WebSocket package, or across a real network. The Deepgram (speech-to-text and text-to-speech) and Chat Completions adapters are tested against fakes (and, for text-to-speech and Chat Completions, a local HTTP server) and have not been run against live services. Tool calling, including streamed tool calls in the Chat Completions adapter, is tested with a scripted model and a local test server; no live model has called a tool yet. The call log's database tests run on SQLite and, in CI, on PostgreSQL 16; it has not been run against a managed or production database. Fallback between providers is tested with fakes only, and only one real vendor has an adapter, so no switch between two live services has been made. The rest is on the roadmap below.
 
+## Web demo API
+
+`app.py` exposes `app`, a standard-library WSGI callable (no third-party dependencies), for Vercel's Python runtime or any WSGI server. It runs scripted calls through the real pipeline with fake providers only; nothing here calls a speech or language service, and the public demo never takes provider keys.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/health` | liveness, and that providers are fakes |
+| `GET /api/scenarios` | the scripted calls, detectors and noise range |
+| `POST /api/simulate` | `{"scenario": "order-status", "noise_db": -35, "detector": "adaptive"}` returns the turn timeline, transcript, VAD segments, a downsampled level trace, per-stage latency (p50/p95) and cost per minute |
+
+- Validation is strict: JSON object only, known fields only, `noise_db` null or a finite number from -80 to -12, bodies up to 2 KB, `application/json` only. Cross-origin browser posts are refused and no CORS headers are sent. There is a per-client and a global rate limit, and at most two simulations run at once.
+- What the numbers mean: transcripts and replies are scripted, the "voice" is a tone, and latency is wall-clock time on the server with fake providers that take no time, with the call sped up 6x. The endpoint stage (300 ms) is the detector's silence window. Prices are illustrative placeholders, not any vendor's.
+- Limits: the rate limiter and concurrency cap are per process, so on a platform that runs several instances each has its own. The second turn's start time varies by a few frames between runs because it waits for the reply to finish.
+- Status: tested locally with in-process requests and a real `wsgiref` server. Not yet verified on Vercel.
+
 ## Why this exists
 
 Frameworks such as LiveKit Agents and Pipecat already provide production voice pipelines, and are the sensible choice for shipping a product. This project builds the parts itself so that each trade-off in a phone agent is visible, testable and measured: when the caller is considered finished, what counts as an interruption, what a slow or wrong transcript costs. The target is an agent that holds a phone call, with latency and accuracy reported for it.
