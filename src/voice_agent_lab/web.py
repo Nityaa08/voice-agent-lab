@@ -296,11 +296,13 @@ def run_simulation(request: SimulationRequest) -> dict[str, Any]:
         "timeline": timeline,
         "vad": {
             "frame_ms": frame_ms,
+            "step_ms": frame_ms * _bucket_size(len(thresholds)),
             "segments": segments,
             "threshold_db": _downsample(thresholds, "last"),
         },
         "waveform": {
             "frame_ms": frame_ms,
+            "step_ms": frame_ms * _bucket_size(len(levels)),
             "points": len(levels),
             "level_db": _downsample(levels, "max"),
         },
@@ -327,11 +329,16 @@ def run_simulation(request: SimulationRequest) -> dict[str, Any]:
     }
 
 
+def _bucket_size(count: int) -> int:
+    """Frames merged into one returned point so that at most ``MAX_WAVEFORM_POINTS`` remain."""
+    return max(1, math.ceil(count / MAX_WAVEFORM_POINTS))
+
+
 def _downsample(values: list[float], how: str) -> list[float]:
     """At most ``MAX_WAVEFORM_POINTS`` values, one per bucket, rounded to 0.1."""
     if not values:
         return []
-    size = max(1, math.ceil(len(values) / MAX_WAVEFORM_POINTS))
+    size = _bucket_size(len(values))
     picks = []
     for start in range(0, len(values), size):
         bucket = values[start : start + size]

@@ -86,6 +86,17 @@ def test_simulate_runs_the_real_pipeline_with_fake_providers():
     assert all(-121 <= v <= 0 for v in result["waveform"]["level_db"])
 
 
+def test_downsampled_series_report_the_time_step_of_each_point():
+    """The chart maps point i to time i * step_ms, so the step must cover the whole call."""
+    result = json.loads(post(App(), {"scenario": "barge-in"})[2])  # longer than 240 frames
+    for series in (result["waveform"]["level_db"], result["vad"]["threshold_db"]):
+        step = result["waveform"]["step_ms"] if series is result["waveform"]["level_db"] else result["vad"]["step_ms"]
+        assert step % result["waveform"]["frame_ms"] == 0
+        assert len(series) * step >= result["duration_ms"] - step
+        assert len(series) * step < result["duration_ms"] + 2 * step
+    assert result["waveform"]["step_ms"] > result["waveform"]["frame_ms"]
+
+
 def test_a_noisy_line_defeats_the_fixed_detector_and_not_the_adaptive_one():
     fixed = json.loads(post(App(), {"scenario": "order-status", "noise_db": -35})[2])
     adaptive = json.loads(

@@ -3,17 +3,125 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>voice-agent-lab</title>
+<meta name="color-scheme" content="dark light">
+<title>voice-agent-lab call console</title>
+<meta name="description" content="Run a scripted phone call through a real voice agent pipeline (voice activity detection, turn taking, latency tracing, cost metering) with fake speech providers.">
+<link rel="stylesheet" href="/console.css">
+<script src="/theme.js"></script>
 </head>
 <body>
-<main>
-<h1>voice-agent-lab</h1>
-<p>A voice agent pipeline, run here with scripted fake providers only. The interactive console is coming; the API is live:</p>
-<ul>
-<li>GET /api/health</li>
-<li>GET /api/scenarios</li>
-<li>POST /api/simulate</li>
-</ul>
+<a class="skip" href="#scope-heading">Skip to the call display</a>
+
+<header class="masthead">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <div>
+      <h1>voice-agent-lab</h1>
+      <p class="brand-sub">call console &middot; strip-chart recorder</p>
+    </div>
+  </div>
+  <button type="button" id="theme-toggle" class="chip" aria-pressed="false">
+    <span id="theme-label">Dark</span> theme
+  </button>
+</header>
+
+<p class="notice" id="notice" role="note">
+  <strong>The voices are fakes.</strong>
+  <span id="notice-text">Every voice, transcript and reply here is a scripted fake. The pipeline, voice activity detector, turn manager and meters are real; no speech or language service is called.</span>
+</p>
+
+<main class="desk">
+  <form id="controls" class="strip" aria-labelledby="controls-heading" autocomplete="off">
+    <h2 id="controls-heading" class="label">Channel strip</h2>
+
+    <fieldset class="group">
+      <legend class="label">Scenario</legend>
+      <div id="scenario-list" class="scenarios">
+        <p class="muted" id="scenario-loading">Loading scenarios&hellip;</p>
+      </div>
+    </fieldset>
+
+    <div class="group">
+      <label class="label" for="noise">Line noise</label>
+      <div class="fader">
+        <input type="range" id="noise" name="noise_db" min="-80" max="-12" step="1" value="-60" aria-describedby="noise-help">
+        <output id="noise-out" for="noise">-60 dBFS</output>
+      </div>
+      <p class="help" id="noise-help">Background hiss on the line. Higher (closer to 0) is louder. Above about -40 dBFS the scripted caller is drowned out.</p>
+    </div>
+
+    <fieldset class="group">
+      <legend class="label">Voice activity detector</legend>
+      <div class="toggle" role="radiogroup" aria-label="Detector">
+        <input type="radio" id="det-fixed" name="detector" value="fixed">
+        <label for="det-fixed">Fixed</label>
+        <input type="radio" id="det-adaptive" name="detector" value="adaptive" checked>
+        <label for="det-adaptive">Adaptive</label>
+      </div>
+      <p class="help">Fixed uses one threshold. Adaptive follows the noise floor of the line.</p>
+    </fieldset>
+
+    <button type="submit" id="run" class="run" disabled>
+      <span class="run-dot" aria-hidden="true"></span>
+      <span id="run-label">Run call</span>
+    </button>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p id="error" class="error" role="alert" hidden></p>
+  </form>
+
+  <div class="display" id="display" aria-busy="false">
+    <section class="panel scope" aria-labelledby="scope-heading">
+      <div class="panel-head">
+        <h2 id="scope-heading" class="label">Line level</h2>
+        <div class="legend" aria-hidden="true">
+          <span class="key key-level">level</span>
+          <span class="key key-threshold">threshold</span>
+          <span class="key key-speech">speech detected</span>
+        </div>
+        <button type="button" id="replay" class="chip" disabled>Replay</button>
+      </div>
+      <canvas id="scope" width="960" height="280" role="img" aria-label="Line level over time. Run a call to draw it."></canvas>
+      <p class="readout" id="scope-summary">No call yet. Pick a scenario and press Run call.</p>
+    </section>
+
+    <section class="panel" aria-labelledby="timeline-heading">
+      <h2 id="timeline-heading" class="label">Turn timeline</h2>
+      <div class="lanes" id="lanes" aria-hidden="true">
+        <div class="lane"><span class="lane-name">Caller</span><div class="track" id="lane-caller"></div></div>
+        <div class="lane"><span class="lane-name">Agent</span><div class="track" id="lane-agent"></div></div>
+        <div class="ruler" id="ruler"></div>
+      </div>
+      <ol class="events" id="events"><li class="muted">Nothing yet.</li></ol>
+    </section>
+
+    <section class="panel" aria-labelledby="transcript-heading">
+      <h2 id="transcript-heading" class="label">Transcript</h2>
+      <ol class="transcript" id="transcript"><li class="muted">Nothing yet.</li></ol>
+    </section>
+
+    <div class="pair">
+      <section class="panel" aria-labelledby="latency-heading">
+        <h2 id="latency-heading" class="label">Latency per stage</h2>
+        <div id="latency" class="bars"><p class="muted">Nothing yet.</p></div>
+        <p class="help" id="latency-note"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="cost-heading">
+        <h2 id="cost-heading" class="label">Cost per minute</h2>
+        <p class="big"><span id="cost-value">&ndash;</span><span class="unit"> USD / min</span></p>
+        <div id="cost-split" class="split" aria-hidden="true"></div>
+        <ul id="cost-legend" class="cost-legend"></ul>
+        <p class="help">Illustrative rates, not a quote from any vendor. Computed from the usage the fake providers reported.</p>
+      </section>
+    </div>
+  </div>
 </main>
+
+<footer class="foot">
+  <p>Source and tests: <a href="https://github.com/Nityaa08/voice-agent-lab">voice-agent-lab on GitHub</a>. The simulation runs on the server with scripted fake providers; the latency numbers are wall-clock times on that server with the call sped up 6&times;, so treat them as indicative only.</p>
+  <noscript><p class="error">This console needs JavaScript to draw the call.</p></noscript>
+</footer>
+
+<script src="/console.js" defer></script>
 </body>
 </html>

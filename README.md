@@ -14,12 +14,20 @@ A voice agent is a pipeline: caller audio → voice activity detection → speec
 |---|---|
 | `GET /api/health` | liveness, and that providers are fakes |
 | `GET /api/scenarios` | the scripted calls, detectors and noise range |
-| `POST /api/simulate` | `{"scenario": "order-status", "noise_db": -35, "detector": "adaptive"}` returns the turn timeline, transcript, VAD segments, a downsampled level trace, per-stage latency (p50/p95) and cost per minute |
+| `POST /api/simulate` | `{"scenario": "order-status", "noise_db": -35, "detector": "adaptive"}` returns the turn timeline, transcript, VAD segments, a downsampled level trace (each point covers `step_ms` of the call), per-stage latency (p50/p95) and cost per minute |
 
 - Validation is strict: JSON object only, known fields only, `noise_db` null or a finite number from -80 to -12, bodies up to 2 KB, `application/json` only. Cross-origin browser posts are refused and no CORS headers are sent. There is a per-client and a global rate limit, and at most two simulations run at once.
 - What the numbers mean: transcripts and replies are scripted, the "voice" is a tone, and latency is wall-clock time on the server with fake providers that take no time, with the call sped up 6x. The endpoint stage (300 ms) is the detector's silence window. Prices are illustrative placeholders, not any vendor's.
 - Limits: the rate limiter and concurrency cap are per process, so on a platform that runs several instances each has its own. The second turn's start time varies by a few frames between runs because it waits for the reply to finish.
 - Status: tested locally with in-process requests and a real `wsgiref` server. Not yet verified on Vercel.
+
+### Call console (web page)
+
+`public/` holds a static page with no build step and no dependencies: `index.html`, `console.css`, `console.js`, `theme.js`. It is a strip-chart recorder: a scenario picker, a line-noise fader, a fixed or adaptive detector switch, an animated level trace with the detector threshold and the stretches where speech was detected, a turn timeline, the transcript, p50/p95 latency per stage and the cost per minute. Dark ("phosphor scope") and light ("chart paper") themes, usable at phone width and from the keyboard, with reduced motion respected. A banner says the voices are fakes.
+
+- The page sets no inline scripts or styles and loads nothing from other sites; it never builds markup from text (a test checks this), and the Content-Security-Policy forbids inline and eval'd script.
+- Checked by rendering in headless Chromium at 1280 px and 390 px, dark and light, with no horizontal scroll and no console errors. Not yet checked with a screen reader or in Safari or Firefox.
+- To run it locally: `python -c "from wsgiref.simple_server import make_server; import app; make_server('127.0.0.1', 8000, app.app).serve_forever()"` and open http://127.0.0.1:8000/.
 
 ## Why this exists
 
