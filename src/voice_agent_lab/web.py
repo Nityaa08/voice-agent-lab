@@ -45,6 +45,7 @@ from typing import Any, Callable, Iterable
 from .adaptive_vad import AdaptiveVADConfig, make_vad
 from .cost import MeteredLLM, MeteredSTT, MeteredTTS, Rates, UsageMeter
 from .latency import LatencyTracer
+from .live import LiveChat, LiveError
 from .llm import FakeLLM
 from .pipeline import PipelineConfig, PipelineEvent
 from .simulate import Agent, CallerTurn, Scenario, simulate_call
@@ -427,7 +428,9 @@ class App:
         runner: Callable[[SimulationRequest], dict[str, Any]] = run_simulation,
         static_dir: Path = STATIC_DIR,
         trust_proxy: bool | None = None,
+        live: LiveChat | None = None,
     ) -> None:
+        self._live = live
         self.limiter = limiter or RateLimiter()
         self._slots = threading.BoundedSemaphore(max_concurrent)
         self._runner = runner
@@ -465,6 +468,8 @@ class App:
             "/api/scenarios": ("GET", self._scenarios),
             "/api/simulate": ("POST", self._simulate),
         }
+        if self._live is not None:
+            routes["/api/live-chat"] = ("POST", self._live_chat)
         if path not in routes:
             raise RequestError(404, "not found")
         allowed, handler = routes[path]
@@ -477,7 +482,7 @@ class App:
         return status, headers + [("Cache-Control", "no-store")], body
 
     def _health(self, environ: dict):
-        return _json(200, {"status": "ok", "fake_providers": True})
+        return _json(200, {"status": "ok", "fake_providers": True, "live_chat": self._live is not None})
 
     def _scenarios(self, environ: dict):
         return _json(
@@ -510,6 +515,32 @@ class App:
             return _json(200, self._runner(request))
         finally:
             self._slots.release()
+
+    def _live_chat(self, environ: dict):
+        """Optional real-model reply. Only routed when live mode is fully configured."""
+        live = self._live
+        assert live is not None
+        self._check_origin(environ)
+        client = self._client(environ)
+        if not live.authorized(environ.get("HTTP_AUTHORIZATION", "")):
+            # Wrong tokens are throttled like any request, so guessing is slow.
+            if not self.limiter.allow(client):
+                status, headers, body = _json(429, {"error": "too many requests"})
+                return status, headers + [("Retry-After", "10")], body
+            status, headers, body = _json(401, {"error": "unauthorized"})
+            return status, headers + [("WWW-Authenticate", "Bearer")], body
+        content_type = environ.get("CONTENT_TYPE", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise RequestError(415, "content type must be application/json")
+        raw = self._read_body(environ)
+        if not self.limiter.allow(client):
+            status, headers, body = _json(429, {"error": "too many requests"})
+            return status, headers + [("Retry-After", "10")], body
+        try:
+            text = live.parse(raw)
+            return _json(200, live.reply(text))
+        except LiveError as error:
+            return _json(error.status, {"error": error.message})
 
     # helpers -------------------------------------------------------------
     def _check_origin(self, environ: dict) -> None:
@@ -566,6 +597,7 @@ class App:
 _REASONS = {
     200: "OK",
     400: "Bad Request",
+    401: "Unauthorized",
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
@@ -573,6 +605,7 @@ _REASONS = {
     415: "Unsupported Media Type",
     429: "Too Many Requests",
     500: "Internal Server Error",
+    502: "Bad Gateway",
     503: "Service Unavailable",
 }
 
@@ -586,4 +619,4 @@ def _json(status: int, payload: Any):
     )
 
 
-application = App()
+application = App(live=LiveChat.from_env(os.environ))

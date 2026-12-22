@@ -8,7 +8,7 @@ A voice agent is a pipeline: caller audio → voice activity detection → speec
 
 ## Web demo API
 
-`app.py` exposes `app`, a standard-library WSGI callable (no third-party dependencies), for Vercel's Python runtime or any WSGI server. It runs scripted calls through the real pipeline with fake providers only; nothing here calls a speech or language service, and the public demo never takes provider keys.
+`app.py` exposes `app`, a standard-library WSGI callable (no third-party dependencies), for Vercel's Python runtime or any WSGI server. It runs scripted calls through the real pipeline with fake providers only; the simulation never calls a speech or language service. An optional live model reply exists but is off unless configured (see below); the public demo runs without it.
 
 | Endpoint | What it does |
 |---|---|
@@ -20,6 +20,25 @@ A voice agent is a pipeline: caller audio → voice activity detection → speec
 - What the numbers mean: transcripts and replies are scripted, the "voice" is a tone, and latency is wall-clock time on the server with fake providers that take no time, with the call sped up 6x. The endpoint stage (300 ms) is the detector's silence window. Prices are illustrative placeholders, not any vendor's.
 - Limits: the rate limiter and concurrency cap are per process, so on a platform that runs several instances each has its own. The second turn's start time varies by a few frames between runs because it waits for the reply to finish.
 - Status: tested locally with in-process requests and a real `wsgiref` server. Not yet verified on Vercel.
+
+### Optional live model reply (off by default)
+
+`POST /api/live-chat` sends one short text to a real chat model and returns its reply. It is **not part of the public demo**. The route exists only when all of these environment variables are set and valid; otherwise the request gets a plain 404 and no provider code runs:
+
+| Variable | Meaning |
+|---|---|
+| `LIVE_MODE` | must be exactly `1` |
+| `LIVE_ACCESS_TOKEN` | at least 32 printable ASCII characters; every request must send `Authorization: Bearer <token>` |
+| `LLM_API_KEY` | the model provider's key |
+| `LLM_MODEL` | the model name |
+| `LLM_BASE_URL` | optional; HTTPS only (plain HTTP only for localhost); defaults to the OpenAI endpoint |
+| `LIVE_MAX_REQUESTS_PER_DAY` | optional hard cap per process and UTC day, 1 to 1000 (default 50) |
+
+Per request: text up to 280 characters, reply capped at 120 tokens and 600 characters, an 8 second timeout. Wrong tokens are compared in constant time and rate limited; failed model calls still count against the daily cap, and error responses never include provider details, the key or the token. `GET /api/health` reports `live_chat: true/false`.
+
+To switch it on in your own Vercel project, add the variables under Project Settings, Environment Variables, then redeploy. Generate the token yourself (for example `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`) and keep it, and the provider key, out of chat, commits and screenshots. Remember that anyone who has the token can spend your provider credit up to the daily cap. The page does not use this endpoint and has no field for a token.
+
+Status: tested with a fake model transport only. No live call to any provider has been made. The daily cap is per process, so a platform running several instances multiplies it. Live speech (Deepgram) is not part of this web mode; that adapter works over a WebSocket server, which Vercel cannot host.
 
 ### Call console (web page)
 

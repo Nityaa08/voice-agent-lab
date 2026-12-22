@@ -53,7 +53,7 @@ def app():
 def test_health(app):
     status, headers, body = call(app, path="/api/health")
     assert status == 200
-    assert json.loads(body) == {"status": "ok", "fake_providers": True}
+    assert json.loads(body) == {"status": "ok", "fake_providers": True, "live_chat": False}
     assert headers["Cache-Control"] == "no-store"
 
 
