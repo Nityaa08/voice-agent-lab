@@ -61,3 +61,15 @@ def test_csp_on_the_page_matches_what_it_loads():
     _, headers, _ = fetch("/")
     csp = headers["Content-Security-Policy"]
     assert "script-src 'self'" in csp and "'unsafe-inline'" not in csp and "'unsafe-eval'" not in csp
+
+
+def test_vercel_serves_static_files_with_the_same_security_headers_as_the_app():
+    """On Vercel the CDN answers for public/ without reaching the Python app, so the
+    headers must also be declared in vercel.json and must not drift from the app's."""
+    import json
+
+    config = json.loads((PUBLIC.parent / "vercel.json").read_text(encoding="utf-8"))
+    rules = [r for r in config["headers"] if r["source"] == "/(.*)"]
+    assert len(rules) == 1
+    declared = {h["key"]: h["value"] for h in rules[0]["headers"]}
+    assert declared == dict(web.SECURITY_HEADERS)
