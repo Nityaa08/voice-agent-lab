@@ -5,7 +5,7 @@ import json
 import pytest
 
 from voice_agent_lab.web import SECURITY_HEADERS, App, RateLimiter
-from tests.test_redteam import call, make_app
+from test_redteam import call, make_app
 
 REQUIRED = {name.lower(): value for name, value in SECURITY_HEADERS}
 
