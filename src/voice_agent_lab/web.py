@@ -56,6 +56,7 @@ from .vad import VADConfig, rms_dbfs
 SPEED = 6.0  # simulated calls run this many times faster than real time
 CALL_TIMEOUT_S = 20.0
 MAX_BODY_BYTES = 2048
+MAX_PATH_CHARS = 200
 MAX_WAVEFORM_POINTS = 240
 NOISE_DB_RANGE = (-80.0, -12.0)
 DETECTORS = ("fixed", "adaptive")
@@ -575,13 +576,18 @@ class App:
             path = "/index.html"
         if "\x00" in path or "\\" in path or (path.endswith("/") and path != "/"):
             raise RequestError(404, "not found")
+        if len(path) > MAX_PATH_CHARS:  # no real file has a path this long
+            raise RequestError(404, "not found")
         root = self._static.resolve()
-        target = (root / path.lstrip("/")).resolve()
-        if root not in target.parents or target.suffix not in STATIC_TYPES:
-            raise RequestError(404, "not found")
-        if not target.is_file():
-            raise RequestError(404, "not found")
-        data = target.read_bytes()
+        try:
+            target = (root / path.lstrip("/")).resolve()
+            if root not in target.parents or target.suffix not in STATIC_TYPES:
+                raise RequestError(404, "not found")
+            if not target.is_file():
+                raise RequestError(404, "not found")
+            data = target.read_bytes()
+        except (OSError, ValueError, RuntimeError):  # e.g. a name too long for the filesystem
+            raise RequestError(404, "not found") from None
         kind = STATIC_TYPES.get(target.suffix) or mimetypes.guess_type(target.name)[0]
         return (
             200,

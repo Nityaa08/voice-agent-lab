@@ -336,3 +336,75 @@ def test_public_default_app_has_no_live_route_whatever_the_request():
         for headers in ({}, {"Authorization": "Bearer " + "t" * 40}):
             status, _, _ = call(app, method, "/api/live-chat", b'{"text":"hi"}', headers=headers)
             assert status in (404, 405), (method, status)
+
+
+# ------------------------------------------- long paths, queries, exhaustion (round 3)
+
+@pytest.mark.parametrize("path", [
+    "/" + "a" * 300,
+    "/" + "a" * 300 + ".js",
+    "/" + "a" * 100000 + ".css",
+    "/" + "a/" * 3000 + "x.js",
+    "/" + "\u00e9" * 400 + ".html",
+    "/" + "." * 5000,
+    "/api/" + "a" * 100000,
+], ids=["name-300", "name-300-js", "name-100k-css", "3000-dirs", "unicode-400", "dots-5000", "api-100k"])
+def test_very_long_paths_are_404_never_500(app, path):
+    status, headers, body = call(app, "GET", path)
+    assert status == 404, (len(path), status)
+    assert b"Traceback" not in body and b"File name too long" not in body
+    assert_headers_clean(headers)
+
+
+def test_many_query_parameters_change_nothing(app):
+    for path in ("/api/health", "/api/scenarios", "/index.html"):
+        status, _, body = call(app, "GET", path, query="a=1&" * 50000)
+        assert status == 200, (path, status)
+        status, _, body = call(app, "GET", path, query="x=" + "%00" * 10000)
+        assert status == 200, (path, status)
+
+
+def test_head_and_options_never_reach_the_simulation(app):
+    for method in ("HEAD", "OPTIONS", "TRACE", "CONNECT", "PATCH", "DELETE"):
+        status, headers, body = call(app, method, "/api/simulate", b'{"scenario":"order-status"}')
+        assert status == 405, (method, status)
+        assert body in (b"", b'{"error":"method not allowed"}')
+
+
+def test_when_every_slot_is_busy_extra_requests_get_503_not_a_queue():
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_runner(request):
+        calls.append(1)
+        entered.set()
+        release.wait(10)
+        return {"ok": True}
+
+    app = App(limiter=RateLimiter(per_key=10**6, everyone_per_minute=10**7),
+              max_concurrent=1, runner=slow_runner)
+    holder = threading.Thread(target=lambda: simulate(app, {"scenario": "order-status"}))
+    holder.start()
+    try:
+        assert entered.wait(5)
+        started = time.perf_counter()
+        status, headers, _ = simulate(app, {"scenario": "order-status"})
+        assert status == 503 and dict(headers).get("Retry-After")
+        assert time.perf_counter() - started < 1.0   # shed at once, not queued
+        assert len(calls) == 1
+    finally:
+        release.set()
+        holder.join(10)
+    assert simulate(app, {"scenario": "order-status"})[0] == 200  # slot came back
+
+
+def test_a_crashing_simulation_gives_500_and_frees_its_slot():
+    def boom(request):
+        raise RuntimeError("secret internal detail /srv/app/x.py")
+
+    app = App(limiter=RateLimiter(per_key=10**6, everyone_per_minute=10**7),
+              max_concurrent=1, runner=boom)
+    for _ in range(3):  # a leaked slot would turn the 2nd and 3rd into 503
+        status, headers, body = simulate(app, {"scenario": "order-status"})
+        assert status == 500
+        assert b"secret" not in body and b"/srv" not in body
