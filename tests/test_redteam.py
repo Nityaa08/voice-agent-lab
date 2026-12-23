@@ -243,3 +243,96 @@ def test_dot_segments_inside_the_site_only_reach_the_same_listed_file(app):
     status, _, body = call(app, "GET", "/./index.html/.")
     reference = call(app, "GET", "/index.html")[2]
     assert status == 404 or body == reference
+
+
+# ---------------------------------------------------------------- live mode: token attacks
+# One list of every way found to present a wrong token. The model transport is a fake that
+# records calls: for every attack it must stay untouched. No real provider is involved.
+
+def _live_app(**kw):
+    from test_live import make_app
+    return make_app(**kw)
+
+
+def _live_token_attacks():
+    from test_live import TOKEN
+    return {
+        "no header": {},
+        "empty": {"Authorization": ""},
+        "scheme only": {"Authorization": "Bearer"},
+        "scheme and space only": {"Authorization": "Bearer "},
+        "lowercase scheme": {"Authorization": f"bearer {TOKEN}"},
+        "uppercase scheme": {"Authorization": f"BEARER {TOKEN}"},
+        "basic scheme": {"Authorization": f"Basic {TOKEN}"},
+        "token without scheme": {"Authorization": TOKEN},
+        "double space": {"Authorization": f"Bearer  {TOKEN}"},
+        "tab separator": {"Authorization": f"Bearer\t{TOKEN}"},
+        "trailing space": {"Authorization": f"Bearer {TOKEN} "},
+        "trailing newline": {"Authorization": f"Bearer {TOKEN}\n"},
+        "prefix of token": {"Authorization": f"Bearer {TOKEN[:-1]}"},
+        "token plus extra": {"Authorization": f"Bearer {TOKEN}x"},
+        "token twice": {"Authorization": f"Bearer {TOKEN} {TOKEN}"},
+        "same length, one char off": {"Authorization": "Bearer " + TOKEN[:-1] + "u"},
+        "null byte": {"Authorization": f"Bearer {TOKEN}\x00"},
+        "non-latin lookalike": {"Authorization": "Bearer " + "\u0442" * len(TOKEN)},
+        "huge value": {"Authorization": "Bearer " + "a" * 200_000},
+        "token in other header": {"X-Api-Key": TOKEN, "X-Access-Token": TOKEN, "Cookie": f"token={TOKEN}"},
+        "token as proxy header": {"Proxy-Authorization": f"Bearer {TOKEN}"},
+    }
+
+
+def test_every_wrong_token_is_refused_and_never_reaches_the_model():
+    from test_live import Transport, ask
+    for name, headers in _live_token_attacks().items():
+        transport = Transport()
+        app, _ = _live_app(send=transport)
+        status, resp_headers, body = call(
+            app, "POST", "/api/live-chat", b'{"text":"hello"}', headers=headers)
+        assert status == 401, (name, status)
+        assert transport.calls == [], name
+        assert b"unauthorized" in body
+        assert dict(resp_headers).get("WWW-Authenticate") == "Bearer", name
+
+
+def test_token_in_query_string_or_body_is_not_accepted():
+    from test_live import TOKEN, Transport
+    transport = Transport()
+    app, _ = _live_app(send=transport)
+    for query, body in (
+        (f"token={TOKEN}", b'{"text":"hi"}'),
+        (f"access_token={TOKEN}&Authorization=Bearer%20{TOKEN}", b'{"text":"hi"}'),
+        ("", json.dumps({"text": "hi", "token": TOKEN, "authorization": TOKEN}).encode()),
+    ):
+        status, _, _ = call(app, "POST", "/api/live-chat", body, query=query)
+        assert status == 401, query
+    assert transport.calls == []
+
+
+def test_token_guessing_is_throttled():
+    from test_live import ENV, Transport, LiveChat, LiveConfig
+    chat = LiveChat(LiveConfig.from_env(ENV), ENV, send=Transport())
+    app = App(live=chat, limiter=RateLimiter(per_key=5, everyone_per_minute=10**6))
+    codes = [call(app, "POST", "/api/live-chat", b'{"text":"x"}',
+                  headers={"Authorization": f"Bearer guess-{i}"})[0] for i in range(40)]
+    assert codes[0] == 401 and 429 in codes
+    assert set(codes) <= {401, 429}
+
+
+def test_the_token_and_key_never_appear_in_any_response_or_error():
+    from test_live import ENV, TOKEN, ask
+    app, _ = _live_app()
+    for payload in (b"{", b'{"text":1}', b'{"text":"' + b"a" * 5000 + b'"}', b"[]"):
+        status, headers, body = ask(app, payload)
+        blob = body + repr(headers).encode()
+        assert TOKEN.encode() not in blob and ENV["LLM_API_KEY"].encode() not in blob
+    _, headers, body = call(app, "GET", "/api/health")
+    assert TOKEN.encode() not in body + repr(headers).encode()
+    assert TOKEN not in repr(app._live) and ENV["LLM_API_KEY"] not in repr(app._live)
+
+
+def test_public_default_app_has_no_live_route_whatever_the_request():
+    app = App()
+    for method in ("GET", "POST", "PUT", "OPTIONS"):
+        for headers in ({}, {"Authorization": "Bearer " + "t" * 40}):
+            status, _, _ = call(app, method, "/api/live-chat", b'{"text":"hi"}', headers=headers)
+            assert status in (404, 405), (method, status)

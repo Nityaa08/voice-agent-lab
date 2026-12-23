@@ -45,8 +45,9 @@ Status: tested with a fake model transport only. No live call to any provider ha
 
 `public/` holds a static page with no build step and no dependencies: `index.html`, `console.css`, `console.js`, `theme.js`. It is a strip-chart recorder: a scenario picker, a line-noise fader, a fixed or adaptive detector switch, an animated level trace with the detector threshold and the stretches where speech was detected, a turn timeline, the transcript, p50/p95 latency per stage and the cost per minute. Dark ("phosphor scope") and light ("chart paper") themes, usable at phone width and from the keyboard, with reduced motion respected. A banner says the voices are fakes.
 
-- The page sets no inline scripts or styles and loads nothing from other sites; it never builds markup from text (a test checks this), and the Content-Security-Policy forbids inline and eval'd script.
+- The page sets no inline scripts or styles and loads nothing from other sites; it never builds markup from text (a source test and a headless-Chromium test that feeds hostile strings into every rendered field both check this; the browser test is skipped where Playwright is not installed), and the Content-Security-Policy forbids inline and eval'd script.
 - Checked by rendering in headless Chromium at 1280 px and 390 px, dark and light, with no horizontal scroll and no console errors. Not yet checked with a screen reader or in Safari or Firefox.
+- Hardening, attacks tried and what is not verified: [SECURITY.md](SECURITY.md).
 - To run it locally: `python -c "from wsgiref.simple_server import make_server; import app; make_server('127.0.0.1', 8000, app.app).serve_forever()"` and open http://127.0.0.1:8000/.
 
 ## Why this exists
