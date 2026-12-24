@@ -71,6 +71,10 @@
           noise.min = String(num(data.noise_db.min, -80)); noise.max = String(num(data.noise_db.max, -12));
           showNoise();
         }
+        if (!(data.scenarios || []).length) {
+          list.appendChild(el("p", "muted", "No scenarios are available."));
+          setError("The service returned no scenarios, so there is nothing to run.");
+        }
         $("run").disabled = !(data.scenarios || []).length;
       })
       .catch(function () {
