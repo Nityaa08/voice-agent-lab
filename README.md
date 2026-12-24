@@ -22,6 +22,19 @@ A voice agent is a pipeline: caller audio → voice activity detection → speec
 - Live demo: <https://voice-agent-lab-sigma.vercel.app> (fake providers only; the public deployment sets no provider keys, and `GET /api/health` reports `"live_chat": false`). Deployed from `main` on Vercel's Python runtime; the pages and `/api/health` have been fetched on the deployment, and the security headers confirmed there. `POST /api/simulate` has been exercised locally (in-process and over a real `wsgiref` socket) but not yet on the deployment. If the project has Vercel Authentication enabled, visitors are asked to sign in until its owner disables it.
 - Attack tests: `tests/test_redteam.py` sends malformed and hostile requests (bad JSON and numbers, header injection, path tricks, floods, concurrency) to the real app. They found one real bug (a very long static path made the app answer 500; fixed, now 404), and no leak or bypass. `tests/test_headers.py` checks that every kind of response (success, validation errors, 403, 404, 405, 413, 415, 429, 500) carries the security headers and grants no cross-origin access. The limits that are not covered are listed above and in [SECURITY.md](SECURITY.md).
 
+### Checking a deployment yourself
+
+Two commands that exercise the deployed demo end to end (replace the host with your own deployment):
+
+```
+curl -s https://voice-agent-lab-sigma.vercel.app/api/health
+curl -s -X POST https://voice-agent-lab-sigma.vercel.app/api/simulate \
+  -H 'content-type: application/json' \
+  -d '{"scenario": "order-status", "noise_db": -35, "detector": "adaptive"}'
+```
+
+The first returns `{"status":"ok","fake_providers":true,"live_chat":false}`. The second returns the call as JSON (turns, transcript, VAD segments, latency, cost). Both need Vercel Authentication to be off for the deployment, otherwise the platform answers with a sign-in page.
+
 ### Optional live model reply (off by default)
 
 `POST /api/live-chat` sends one short text to a real chat model and returns its reply. It is **not part of the public demo**. The route exists only when all of these environment variables are set and valid; otherwise the request gets a plain 404 and no provider code runs:
